@@ -1,20 +1,21 @@
-#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 #include <X11/Xlib.h>
-#include <X11/Xatom.h>
 #include <X11/Xutil.h>
+#include <X11/Xatom.h>
 #include <X11/keysym.h>
 #include <X11/extensions/shape.h>
 
-#define SS        4            /* суперсэмплинг 4x4 */
-#define FADE_FAR  44
-#define FADE_NEAR 3
 #define N_SIDES   9
 #define DIAMETER  234
-#define WIN       DIAMETER
 #define RADIUS    (DIAMETER / 2)
+#define WIN       DIAMETER
+#define FADE_NEAR 3
+#define FADE_FAR  44
+#define SS        4            /* суперсэмплинг 4x4 */
+#define NBINS     512
 
 static double seg_dist(double px, double py,
                        double ax, double ay, double bx, double by)
@@ -39,7 +40,6 @@ static double smoothstep(double edge0, double edge1, double x)
     return u * u * (3.0 - 2.0 * u);
 }
 
-/* радуга по опорным точкам: равные полосы, плавные переходы */
 static void rainbow(double t, double *r, double *g, double *b)
 {
     static const double anchors[][3] = {
@@ -82,10 +82,20 @@ int main(void)
         vy[i] = RADIUS + RADIUS * sin(a);
     }
 
-    char *data = calloc((size_t)WIN * WIN * 4, 1);
+    /* размах фигуры вдоль диагонали — для шкалы градиента */
+    double smin = 1e9, smax = -1e9;
+    for (int i = 0; i < N_SIDES; i++) {
+        double s = vx[i] + vy[i];
+        if (s < smin) smin = s;
+        if (s > smax) smax = s;
+    }
+
+    /* проход 1: альфа каждого пикселя (суперсэмплинг) */
+    float *amap = malloc(sizeof(float) * WIN * WIN);
+    if (!amap) { fprintf(stderr, "no memory\n"); return 1; }
     for (int y = 0; y < WIN; y++)
         for (int x = 0; x < WIN; x++) {
-            double accR = 0, accG = 0, accB = 0, accA = 0;
+            double accA = 0;
             for (int sy = 0; sy < SS; sy++)
                 for (int sx = 0; sx < SS; sx++) {
                     double px = x + (sx + 0.5) / SS;
@@ -101,32 +111,57 @@ int main(void)
                         if (d < dist) dist = d;
                     }
                     if (!inside) continue;
-                    /* smoothstep вместо линейного перехода:
-                       острые углы ядра перестают быть видимыми шипами */
-                    double alpha = smoothstep(FADE_NEAR, FADE_FAR, dist);
-                    double t = (px + py) / (2.0 * (WIN - 1));
-                    double r, g, b;
-                    rainbow(t, &r, &g, &b);
-                    accR += r * alpha;
-                    accG += g * alpha;
-                    accB += b * alpha;
-                    accA += alpha;
+                    accA += smoothstep(FADE_NEAR, FADE_FAR, dist);
                 }
-            double inv = 1.0 / (SS * SS);
-            accR *= inv; accG *= inv; accB *= inv; accA *= inv;
-            unsigned char *p = (unsigned char *)data + 4 * (y * WIN + x);
-            int ir = (int)(accR * 255 + 0.5);
-            int ig = (int)(accG * 255 + 0.5);
-            int ib = (int)(accB * 255 + 0.5);
-            int ia = (int)(accA * 255 + 0.5);
-            if (ir > 255) ir = 255;
-            if (ig > 255) ig = 255;
-            if (ib > 255) ib = 255;
-            p[0] = (unsigned char)ib;
-            p[1] = (unsigned char)ig;
-            p[2] = (unsigned char)ir;
-            p[3] = (unsigned char)ia;
+            amap[y * WIN + x] = (float)(accA / (SS * SS));
         }
+
+    /* гистограмма видимой (альфа-взвешенной) площади по диагонали */
+    double hist[NBINS];
+    memset(hist, 0, sizeof hist);
+    for (int y = 0; y < WIN; y++)
+        for (int x = 0; x < WIN; x++) {
+            double a = amap[y * WIN + x];
+            if (a <= 0) continue;
+            double s = (x + 0.5) + (y + 0.5);
+            int bin = (int)(((s - smin) / (smax - smin)) * NBINS);
+            if (bin < 0) bin = 0;
+            if (bin >= NBINS) bin = NBINS - 1;
+            hist[bin] += a;
+        }
+
+    double total = 0;
+    for (int i = 0; i < NBINS; i++) total += hist[i];
+    if (total <= 0) total = 1;
+
+    /* LUT: диагональ -> t, чтобы каждый цветовой отрезок
+       занимал равную видимую площадь */
+    double t_lut[NBINS];
+    double cum = 0;
+    for (int i = 0; i < NBINS; i++) {
+        t_lut[i] = (cum + hist[i] * 0.5) / total;
+        cum += hist[i];
+    }
+
+    /* проход 2: цвет по LUT, премультиплицированная альфа */
+    char *data = calloc((size_t)WIN * WIN * 4, 1);
+    for (int y = 0; y < WIN; y++)
+        for (int x = 0; x < WIN; x++) {
+            double a = amap[y * WIN + x];
+            unsigned char *p = (unsigned char *)data + 4 * (y * WIN + x);
+            if (a <= 0) continue;
+            double s = (x + 0.5) + (y + 0.5);
+            int bin = (int)(((s - smin) / (smax - smin)) * NBINS);
+            if (bin < 0) bin = 0;
+            if (bin >= NBINS) bin = NBINS - 1;
+            double r, g, bl;
+            rainbow(t_lut[bin], &r, &g, &bl);
+            p[0] = (unsigned char)(bl * a * 255 + 0.5);   /* B */
+            p[1] = (unsigned char)(g  * a * 255 + 0.5);   /* G */
+            p[2] = (unsigned char)(r  * a * 255 + 0.5);   /* R */
+            p[3] = (unsigned char)(a  * 255 + 0.5);       /* A */
+        }
+    free(amap);
 
     XImage *img = XCreateImage(dpy, vinfo.visual, 32, ZPixmap, 0,
                                data, WIN, WIN, 32, WIN * 4);
@@ -144,7 +179,6 @@ int main(void)
                              CWOverrideRedirect | CWColormap |
                              CWBackPixmap | CWBorderPixel, &swa);
 
-    /* тип DOCK: mutter не анимирует и не затеняет окно — меньше рывков */
     Atom wt   = XInternAtom(dpy, "_NET_WM_WINDOW_TYPE", False);
     Atom dock = XInternAtom(dpy, "_NET_WM_WINDOW_TYPE_DOCK", False);
     XChangeProperty(dpy, w, wt, XA_ATOM, 32, PropModeReplace,
@@ -165,6 +199,7 @@ int main(void)
     XSelectInput(dpy, w, ExposureMask | KeyPressMask |
                           ButtonPressMask | ButtonReleaseMask);
     XMapWindow(dpy, w);
+    XGrabKeyboard(dpy, w, True, GrabModeAsync, GrabModeAsync, CurrentTime);
     XPutImage(dpy, w, gc, img, 0, 0, 0, 0, WIN, WIN);
     XFlush(dpy);
 
@@ -212,10 +247,10 @@ int main(void)
         }
     }
 
+    XUngrabKeyboard(dpy, CurrentTime);
     XDestroyWindow(dpy, w);
     XFreeGC(dpy, gc);
     XDestroyImage(img);
     XCloseDisplay(dpy);
     return 0;
 }
-
