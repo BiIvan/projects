@@ -1,19 +1,20 @@
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <math.h>
 #include <X11/Xlib.h>
+#include <X11/Xatom.h>
 #include <X11/Xutil.h>
 #include <X11/keysym.h>
 #include <X11/extensions/shape.h>
 
+#define SS        4            /* суперсэмплинг 4x4 */
+#define FADE_FAR  44
+#define FADE_NEAR 3
 #define N_SIDES   9
 #define DIAMETER  234
-#define RADIUS    (DIAMETER / 2)
 #define WIN       DIAMETER
-#define FADE_NEAR 3
-#define FADE_FAR  44
-#define SS        3            /* суперсэмплинг: 3x3 на пиксель */
+#define RADIUS    (DIAMETER / 2)
 
 static double seg_dist(double px, double py,
                        double ax, double ay, double bx, double by)
@@ -32,21 +33,33 @@ static double clamp01(double v)
     return v;
 }
 
-/* радужный градиент: t=0 — чёрный, t=1 — белый, между — вся радуга */
+static double smoothstep(double edge0, double edge1, double x)
+{
+    double u = clamp01((x - edge0) / (edge1 - edge0));
+    return u * u * (3.0 - 2.0 * u);
+}
+
+/* радуга по опорным точкам: равные полосы, плавные переходы */
 static void rainbow(double t, double *r, double *g, double *b)
 {
-    double v = clamp01(t / 0.4);                    /* яркость: 0 -> 1   */
-    double h = clamp01((t - 0.30) / 0.40) * 300.0;  /* оттенок: красный -> фиолетовый */
-    double s = 1.0 - clamp01((t - 0.70) / 0.30);    /* насыщенность -> 0 = белый */
-    double c = v * s;
-    double x = c * (1.0 - fabs(fmod(h / 60.0, 2.0) - 1.0));
-    double m = v - c;
-    if      (h <  60) { *r = c + m; *g = x + m; *b = m; }
-    else if (h < 120) { *r = x + m; *g = c + m; *b = m; }
-    else if (h < 180) { *r = m;     *g = c + m; *b = x + m; }
-    else if (h < 240) { *r = m;     *g = x + m; *b = c + m; }
-    else if (h < 300) { *r = x + m; *g = m;     *b = c + m; }
-    else              { *r = c + m; *g = m;     *b = x + m; }
+    static const double anchors[][3] = {
+        {  0,   0,   0},   /* чёрный    */
+        {255,   0,   0},   /* красный   */
+        {255, 255,   0},   /* жёлтый    */
+        {  0, 255,   0},   /* зелёный   */
+        {  0, 255, 255},   /* голубой   */
+        {  0,   0, 255},   /* синий     */
+        {255,   0, 255},   /* пурпурный */
+        {255, 255, 255},   /* белый     */
+    };
+    int n = (int)(sizeof anchors / sizeof anchors[0]);
+    double f = clamp01(t) * (n - 1);
+    int i = (int)f;
+    if (i >= n - 1) i = n - 2;
+    double u = f - i;
+    *r = (anchors[i][0] * (1 - u) + anchors[i + 1][0] * u) / 255.0;
+    *g = (anchors[i][1] * (1 - u) + anchors[i + 1][1] * u) / 255.0;
+    *b = (anchors[i][2] * (1 - u) + anchors[i + 1][2] * u) / 255.0;
 }
 
 int main(void)
@@ -69,7 +82,6 @@ int main(void)
         vy[i] = RADIUS + RADIUS * sin(a);
     }
 
-    /* пиксели фигуры с суперсэмплингом */
     char *data = calloc((size_t)WIN * WIN * 4, 1);
     for (int y = 0; y < WIN; y++)
         for (int x = 0; x < WIN; x++) {
@@ -89,19 +101,19 @@ int main(void)
                         if (d < dist) dist = d;
                     }
                     if (!inside) continue;
-                    double alpha = (dist - FADE_NEAR) / (FADE_FAR - FADE_NEAR);
-                    if (alpha < 0) alpha = 0;
-                    if (alpha > 1) alpha = 1;
+                    /* smoothstep вместо линейного перехода:
+                       острые углы ядра перестают быть видимыми шипами */
+                    double alpha = smoothstep(FADE_NEAR, FADE_FAR, dist);
                     double t = (px + py) / (2.0 * (WIN - 1));
                     double r, g, b;
                     rainbow(t, &r, &g, &b);
-                    accR += r * alpha;      /* premultiplied alpha */
+                    accR += r * alpha;
                     accG += g * alpha;
                     accB += b * alpha;
                     accA += alpha;
                 }
-            accR /= SS * SS; accG /= SS * SS;
-            accB /= SS * SS; accA /= SS * SS;
+            double inv = 1.0 / (SS * SS);
+            accR *= inv; accG *= inv; accB *= inv; accA *= inv;
             unsigned char *p = (unsigned char *)data + 4 * (y * WIN + x);
             int ir = (int)(accR * 255 + 0.5);
             int ig = (int)(accG * 255 + 0.5);
@@ -110,10 +122,10 @@ int main(void)
             if (ir > 255) ir = 255;
             if (ig > 255) ig = 255;
             if (ib > 255) ib = 255;
-            p[0] = (unsigned char)ib;   /* B */
-            p[1] = (unsigned char)ig;   /* G */
-            p[2] = (unsigned char)ir;   /* R */
-            p[3] = (unsigned char)ia;   /* A */
+            p[0] = (unsigned char)ib;
+            p[1] = (unsigned char)ig;
+            p[2] = (unsigned char)ir;
+            p[3] = (unsigned char)ia;
         }
 
     XImage *img = XCreateImage(dpy, vinfo.visual, 32, ZPixmap, 0,
@@ -132,10 +144,15 @@ int main(void)
                              CWOverrideRedirect | CWColormap |
                              CWBackPixmap | CWBorderPixel, &swa);
 
+    /* тип DOCK: mutter не анимирует и не затеняет окно — меньше рывков */
+    Atom wt   = XInternAtom(dpy, "_NET_WM_WINDOW_TYPE", False);
+    Atom dock = XInternAtom(dpy, "_NET_WM_WINDOW_TYPE_DOCK", False);
+    XChangeProperty(dpy, w, wt, XA_ATOM, 32, PropModeReplace,
+                    (unsigned char *)&dock, 1);
+
     XGCValues gcv;
     GC gc = XCreateGC(dpy, w, 0, &gcv);
 
-    /* клики мимо фигуры проходят сквозь окно */
     XPoint pts[N_SIDES];
     for (int i = 0; i < N_SIDES; i++) {
         pts[i].x = (short)vx[i];
@@ -171,7 +188,6 @@ int main(void)
                              None, None, CurrentTime);
             }
         } else if (ev.type == MotionNotify && dragging) {
-            /* выкачиваем очередь: берём самое свежее движение */
             XEvent nxt;
             while (XPending(dpy)) {
                 XPeekEvent(dpy, &nxt);
@@ -202,3 +218,4 @@ int main(void)
     XCloseDisplay(dpy);
     return 0;
 }
+
