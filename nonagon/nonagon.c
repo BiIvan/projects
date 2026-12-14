@@ -1,54 +1,27 @@
-/* nonagon.c — девятиугольник с диагональным градиентом
- * чёрный -> белый поверх экрана, восстановление фона по любой клавише
- * или кнопке мыши. Чистый Xlib, без cairo/gdk.
- * Сборка: gcc nonagon.c -o nonagon -lX11 -lm
- */
-#include <X11/Xlib.h>
-#include <X11/Xutil.h>
-#include <X11/XKBlib.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
-#include <unistd.h>
+#include <X11/Xlib.h>
+#include <X11/Xutil.h>
+#include <X11/keysym.h>
+#include <X11/extensions/shape.h>
 
-#define N_SIDES 9
-#define RADIUS  280
+#define N_SIDES   9
+#define DIAMETER  234
+#define RADIUS    (DIAMETER / 2)
+#define WIN       DIAMETER
+#define FADE_NEAR 3
+#define FADE_FAR  44
 
-static void draw_nonagon(Display *dpy, Window w, int W, int H)
+static double seg_dist(double px, double py,
+                       double ax, double ay, double bx, double by)
 {
-    int R = H / 3;
-    int cx = W / 2, cy = H / 2;
-    XPoint pts[N_SIDES];
-    for (int i = 0; i < N_SIDES; i++) {
-        double a = 2 * M_PI * i / N_SIDES - M_PI / 2;
-        pts[i].x = (short)(cx + R * cos(a));
-        pts[i].y = (short)(cy + R * sin(a));
-    }
-    Region rgn = XPolygonRegion(pts, N_SIDES, EvenOddRule);
-
-    XGCValues gcv;
-    GC gc = XCreateGC(dpy, w, 0, &gcv);
-    XSetRegion(dpy, gc, rgn);
-
-    int ymin = H, ymax = 0, xmin = W, xmax = 0;
-    for (int i = 0; i < N_SIDES; i++) {
-        if (pts[i].y < ymin) ymin = pts[i].y;
-        if (pts[i].y > ymax) ymax = pts[i].y;
-        if (pts[i].x < xmin) xmin = pts[i].x;
-        if (pts[i].x > xmax) xmax = pts[i].x;
-    }
-    /* вертикальный градиент построчно внутри области многоугольника */
-    for (int y = ymin; y <= ymax; y++) {
-        double t = (double)(y - ymin) / (ymax - ymin);
-        int r = (int)(40 + 200 * t);
-        int g = (int)(40 + 200 * t);
-        int b = (int)(160 + 60 * t);
-        XSetForeground(dpy, gc, (r << 16) | (g << 8) | b);
-        XFillRectangle(dpy, w, gc, xmin, y, xmax - xmin, 1);
-    }
-    XDestroyRegion(rgn);
-    XFreeGC(dpy, gc);
+    double dx = bx - ax, dy = by - ay;
+    double t = ((px - ax) * dx + (py - ay) * dy) / (dx * dx + dy * dy);
+    if (t < 0) t = 0;
+    if (t > 1) t = 1;
+    return hypot(px - (ax + t * dx), py - (ay + t * dy));
 }
 
 int main(void)
@@ -56,32 +29,123 @@ int main(void)
     Display *dpy = XOpenDisplay(NULL);
     if (!dpy) { fprintf(stderr, "cannot open display\n"); return 1; }
     int scr = DefaultScreen(dpy);
-    int W = DisplayWidth(dpy, scr);
-    int H = DisplayHeight(dpy, scr);
+    int Wscr = DisplayWidth(dpy, scr), Hscr = DisplayHeight(dpy, scr);
+
+    XVisualInfo vinfo;
+    if (!XMatchVisualInfo(dpy, scr, 32, TrueColor, &vinfo)) {
+        fprintf(stderr, "нет 32-битного визуала\n");
+        return 1;
+    }
+
+    double vx[N_SIDES], vy[N_SIDES];
+    for (int i = 0; i < N_SIDES; i++) {
+        double a = 2 * M_PI * i / N_SIDES - M_PI / 2;
+        vx[i] = RADIUS + RADIUS * cos(a);
+        vy[i] = RADIUS + RADIUS * sin(a);
+    }
+
+    /* пиксели фигуры */
+    char *data = calloc((size_t)WIN * WIN * 4, 1);
+    for (int y = 0; y < WIN; y++)
+        for (int x = 0; x < WIN; x++) {
+            double px = x + 0.5, py = y + 0.5;
+            int inside = 1;
+            double dist = 1e9;
+            for (int i = 0; i < N_SIDES; i++) {
+                int j = (i + 1) % N_SIDES;
+                double cross = (vx[j] - vx[i]) * (py - vy[i])
+                             - (vy[j] - vy[i]) * (px - vx[i]);
+                if (cross < 0) inside = 0;
+                double d = seg_dist(px, py, vx[i], vy[i], vx[j], vy[j]);
+                if (d < dist) dist = d;
+            }
+            unsigned char *p = (unsigned char *)data + 4 * (y * WIN + x);
+            if (!inside) continue;
+            double alpha = (dist - FADE_NEAR) / (FADE_FAR - FADE_NEAR);
+            if (alpha < 0) alpha = 0;
+            if (alpha > 1) alpha = 1;
+            double t = (px + py) / (2.0 * (WIN - 1));
+            int c = (int)(255 * t), a8 = (int)(255 * alpha);
+            p[0] = (unsigned char)(c * alpha);
+            p[1] = (unsigned char)(c * alpha);
+            p[2] = (unsigned char)(c * alpha);
+            p[3] = (unsigned char)a8;
+        }
+
+    XImage *img = XCreateImage(dpy, vinfo.visual, 32, ZPixmap, 0,
+                               data, WIN, WIN, 32, WIN * 4);
 
     XSetWindowAttributes swa;
     memset(&swa, 0, sizeof swa);
-    swa.override_redirect = True;      /* окно без рамки, поверх всего */
+    swa.override_redirect = True;
+    swa.colormap = XCreateColormap(dpy, RootWindow(dpy, scr), vinfo.visual, AllocNone);
+    swa.background_pixmap = None;
+    swa.border_pixel = 0;
 
-    Window w = XCreateWindow(dpy, RootWindow(dpy, scr), 0, 0, W, H, 0,
-                             CopyFromParent, InputOutput, CopyFromParent,
-                             CWOverrideRedirect, &swa);
-    XSelectInput(dpy, w, ExposureMask | KeyPressMask | ButtonPressMask);
+    int wx = (Wscr - WIN) / 2, wy = (Hscr - WIN) / 2;
+    Window w = XCreateWindow(dpy, RootWindow(dpy, scr), wx, wy, WIN, WIN, 0,
+                             32, InputOutput, vinfo.visual,
+                             CWOverrideRedirect | CWColormap |
+                             CWBackPixmap | CWBorderPixel, &swa);
+
+    XGCValues gcv;
+    GC gc = XCreateGC(dpy, w, 0, &gcv);
+
+    /* клики мимо фигуры проходят сквозь окно */
+    XPoint pts[N_SIDES];
+    for (int i = 0; i < N_SIDES; i++) {
+        pts[i].x = (short)vx[i];
+        pts[i].y = (short)vy[i];
+    }
+    Region rgn = XPolygonRegion(pts, N_SIDES, EvenOddRule);
+    XShapeCombineRegion(dpy, w, ShapeInput, 0, 0, rgn, ShapeSet);
+    XDestroyRegion(rgn);
+
+    XSelectInput(dpy, w, ExposureMask | KeyPressMask |
+                          ButtonPressMask | ButtonReleaseMask);
     XMapWindow(dpy, w);
-    XSetInputFocus(dpy, w, RevertToNone, CurrentTime);  /* чтобы ловить клавиши */
+    XPutImage(dpy, w, gc, img, 0, 0, 0, 0, WIN, WIN);
+    XFlush(dpy);
 
-    int drawn = 0;
+    int dragging = 0, offx = 0, offy = 0;
     for (;;) {
         XEvent ev;
         XNextEvent(dpy, &ev);
-        if (ev.type == Expose && ev.xexpose.count == 0 && !drawn) {
-            draw_nonagon(dpy, w, W, H);
-            drawn = 1;
-        } else if (ev.type == KeyPress || ev.type == ButtonPress) {
-            break;
+        if (ev.type == Expose) {
+            XPutImage(dpy, w, gc, img, 0, 0, 0, 0, WIN, WIN);
+        } else if (ev.type == KeyPress) {
+            if (XLookupKeysym(&ev.xkey, 0) == XK_Escape) break;
+        } else if (ev.type == ButtonPress) {
+            if (ev.xbutton.button == 3) break;          /* правая — выход */
+            if (ev.xbutton.button == 1) {               /* левая — таскать */
+                dragging = 1;
+                offx = ev.xbutton.x_root - wx;
+                offy = ev.xbutton.y_root - wy;
+                XGrabPointer(dpy, w, True,
+                             ButtonReleaseMask | PointerMotionMask,
+                             GrabModeAsync, GrabModeAsync,
+                             None, None, CurrentTime);
+            }
+        } else if (ev.type == MotionNotify && dragging) {
+            int nx = ev.xmotion.x_root - offx;
+            int ny = ev.xmotion.y_root - offy;
+            if (nx < 0) nx = 0;
+            if (ny < 0) ny = 0;
+            if (nx > Wscr - WIN) nx = Wscr - WIN;
+            if (ny > Hscr - WIN) ny = Hscr - WIN;
+            if (nx != wx || ny != wy) {
+                wx = nx; wy = ny;
+                XMoveWindow(dpy, w, wx, wy);
+            }
+        } else if (ev.type == ButtonRelease && dragging) {
+            dragging = 0;
+            XUngrabPointer(dpy, CurrentTime);
         }
     }
+
     XDestroyWindow(dpy, w);
+    XFreeGC(dpy, gc);
+    XDestroyImage(img);   /* освободит и data */
     XCloseDisplay(dpy);
     return 0;
 }
