@@ -1,0 +1,151 @@
+11:07:53 [1] isbi@yapr SynologyDebian ~  (unknown)  
+$ history
+    1  2026.10.16 10:48:08  =>  su root
+    2  2026.10.16 10:53:37  =>  git clone git@github.com:BiIvan/game_server_trivial.git
+    3  2026.10.16 10:54:28  =>  source ~./bashrc
+    4  2026.10.16 10:54:46  =>  ls -lahi 
+    5  2026.10.16 10:55:19  =>  source ./bashrc
+    6  2026.10.16 10:55:42  =>  cat .bashrc
+    7  2026.10.16 10:56:08  =>  source .bashrc
+    8  2026.10.16 10:56:25  =>  git clone git@github.com:BiIvan/game_server_trivial.git
+    9  2026.10.16 10:56:42  =>  cat << 'EOF' > ~/.ssh/id_ed25519
+-----BEGIN OPENSSH PRIVATE KEY-----
+b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW
+QyNTUxOQAAACAAGn8ws008trqat6n16C/VQR02Z7OjQ0DBPpW1WQfHNwAAAJjGL/LMxi/y
+zAAAAAtzc2gtZWQyNTUxOQAAACAAGn8ws008trqat6n16C/VQR02Z7OjQ0DBPpW1WQfHNw
+AAAECG39DTK99vQ1tirdJsRV6x7S44CML4TKH156lNa01uyQAafzCzTTy2upq3qfXoL9VB
+HTZns6NDQME+lbVZB8c3AAAAE2lzYkBERVNLVE9QLVVNUk5PUFEBAg==
+EOF
+   10  2026.10.16 10:57:02  =>  git clone git@github.com:BiIvan/game_server_trivial.git
+   11  2026.10.16 10:57:39  =>  chmod 600 ./.ssh/id_ed25519 
+   12  2026.10.16 10:57:42  =>  git clone git@github.com:BiIvan/game_server_trivial.git
+   13  2026.10.16 10:57:58  =>  nano /home/isbi/.ssh/id_ed25519
+   14  2026.10.16 10:58:09  =>  git clone git@github.com:BiIvan/game_server_trivial.git
+   15  2026.10.16 10:58:36  =>  git config --global user.name "BiIvan"
+   16  2026.10.16 10:58:43  =>  git config --global user.email "79299163851@mail.ru"
+   17  2026.10.16 10:58:48  =>  git clone git@github.com:BiIvan/game_server_trivial.git
+   18  2026.10.16 11:00:01  =>  ls -lahi
+   19  2026.10.16 11:00:18  =>  ls -lahi ./.ssh/
+   20  2026.10.16 11:01:06  =>  git clone git@github.com:BiIvan/game_server_trivial.git
+   21  2026.10.16 11:01:43  =>  su root
+   22  2026.10.16 11:03:56  =>  apt install -y tmux
+   23  2026.10.16 11:04:04  =>  su root
+   24  2026.10.16 11:04:48  =>  git clone git@github.com:BiIvan/game_server_trivial.git
+   25  2026.10.16 11:05:07  =>  nano ./.bashrc
+   26  2026.10.16 11:05:42  =>  su root
+   27  2026.10.16 11:06:48  =>  reboot
+   28  2026.10.16 11:06:57  =>  /bin/reboot
+   29  2026.10.16 11:07:04  =>  /sbin/reboot
+   30  2026.10.16 11:07:11  =>  su root
+sudo -i
+su root
+   31  2026.10.16 11:10:45  =>  git clone git@github.com:BiIvan/game_server_trivial.git
+   32  2026.10.16 11:13:17  =>  nano ./.bashrc
+   33  2026.10.16 11:13:37  =>  nano ./.ssh/id_ed25519 
+   34  2026.10.16 11:16:33  =>  nano ./.ssh/id_ed25519.pub
+   35  2026.10.16 11:16:42  =>  git clone git@github.com:BiIvan/game_server_trivial.git
+   36  2026.10.16 11:17:27  =>  ~/game_server_trivial$ ls -lahi
+   37  2026.10.16 11:17:42  =>  ls -lahi
+   38  2026.10.16 11:18:09  =>  cd game_server_trivial/
+   39  2026.10.16 11:19:01  =>  su root
+   40  2026.10.16 11:31:50  =>  df -H
+   41  2026.10.16 11:34:08  =>  lsblk
+   42  2026.10.16 11:34:25  =>  df -HT
+   43  2026.10.16 11:34:38  =>  pvs
+   44  2026.10.16 11:34:48  =>  vgs
+   45  2026.10.16 11:34:53  =>  su root
+   46  2026.10.16 13:10:20  =>  systemctl status ssh
+   47  2026.10.16 13:10:49  =>  df -HT
+   48  2026.10.16 13:12:14  =>  su root
+   49  2026.10.16 13:42:42  =>  cd game_server_trivial/
+   50  2026.10.16 13:42:56  =>  su root
+   51  2026.10.18 03:53:21  =>  for i in $(seq 1 10); do   curl --noproxy '*' -sS -o /dev/null     -w 'code=%{http_code} connect=%{time_connect}s ttfb=%{time_starttransfer}s total=%{time_total}s\n'     http://127.0.0.1:8888/api/v1/maps; done
+   52  2026.10.18 03:53:29  =>  su root
+   53  2026.12.12 13:31:52  =>  vi
+   54  2026.12.12 13:32:48  =>  vi ~/.vimrc
+   55  2026.12.12 13:42:16  =>  cat ~/.vimrc 
+   56  2026.12.12 13:42:34  =>  vim test.c
+   57  2026.12.12 13:42:41  =>  vi test.c
+   58  2026.12.12 13:45:51  =>  cat ~/.vimrc 
+   59  2026.12.12 13:45:57  =>  vi ~/.vimrc
+   60  2026.12.12 13:47:07  =>  sudo apt install openssh
+   61  2026.12.12 13:47:33  =>  su root
+   62  2026.12.12 15:01:45  =>  vi test.c
+   63  2026.12.12 15:02:19  =>  nano ~/.vimrc 
+   64  2026.12.12 15:02:35  =>  vi test.c
+   65  2026.12.12 15:05:26  =>  su root
+   66  2026.12.12 15:40:07  =>  systemctl status qemu-guest-agent
+   67  2026.12.12 15:40:20  =>  vim test.c
+   68  2026.12.12 15:40:36  =>  /usr/bin/vim test.c
+   69  2026.12.14 07:50:15  =>  cat ./.ssh/inside_ed*
+11:36:45 [1] isbi@yapr SynologyDebian ~  (unknown)  
+$ vim /mnt/projects/
+.git/    nonagon/ 
+11:36:45 [1] isbi@yapr SynologyDebian ~  (unknown)  
+$ vim /mnt/projects/nonagon/
+nonagon           nonagon.c         root_check_0.png  root_check.png    
+11:36:45 [1] isbi@yapr SynologyDebian ~  (unknown)  
+$ vim /mnt/projects/nonagon/nonagon.c 
+bash: vim: command not found
+11:37:34 [1] isbi@yapr SynologyDebian ~  (unknown)  
+$ where vim
+bash: where: command not found
+11:37:56 [1] isbi@yapr SynologyDebian ~  (unknown)  
+$ which vim
+11:38:44 [1] isbi@yapr SynologyDebian ~  (unknown)  
+$ su root
+Password: 
+11:39:02 [2] root@yapr Synology Debian /home/isbi  (unknown)  
+# apt install -y vim
+Installing:                     
+  vim
+
+Installing dependencies:
+  vim-runtime
+
+Suggested packages:
+  ctags  vim-doc  vim-scripts
+
+Summary:
+  Upgrading: 0, Installing: 2, Removing: 0, Not Upgrading: 8
+  Download size: 8,800 kB
+  Space needed: 43.4 MB / 73.7 GB available
+
+Get:1 http://deb.debian.org/debian trixie/main amd64 vim-runtime all 2:9.1.1230-2+deb13u2 [7,129 kB]
+Get:2 http://deb.debian.org/debian trixie/main amd64 vim amd64 2:9.1.1230-2+deb13u2 [1,671 kB]
+Fetched 8,800 kB in 1s (13.3 MB/s)
+Selecting previously unselected package vim-runtime.
+(Reading database ... 147854 files and directories currently installed.)
+Preparing to unpack .../vim-runtime_2%3a9.1.1230-2+deb13u2_all.deb ...
+Adding 'diversion of /usr/share/vim/vim91/doc/help.txt to /usr/share/vim/vim91/doc/help.txt.vim-tiny by vim-runtime'
+Adding 'diversion of /usr/share/vim/vim91/doc/tags to /usr/share/vim/vim91/doc/tags.vim-tiny by vim-runtime'
+Unpacking vim-runtime (2:9.1.1230-2+deb13u2) ...
+Selecting previously unselected package vim.
+Preparing to unpack .../vim_2%3a9.1.1230-2+deb13u2_amd64.deb ...
+Unpacking vim (2:9.1.1230-2+deb13u2) ...
+Setting up vim-runtime (2:9.1.1230-2+deb13u2) ...
+Setting up vim (2:9.1.1230-2+deb13u2) ...
+update-alternatives: using /usr/bin/vim.basic to provide /usr/bin/ex (ex) in auto mode
+update-alternatives: using /usr/bin/vim.basic to provide /usr/bin/rview (rview) in auto mode
+update-alternatives: using /usr/bin/vim.basic to provide /usr/bin/rvim (rvim) in auto mode
+update-alternatives: using /usr/bin/vim.basic to provide /usr/bin/vi (vi) in auto mode
+update-alternatives: using /usr/bin/vim.basic to provide /usr/bin/view (view) in auto mode
+update-alternatives: using /usr/bin/vim.basic to provide /usr/bin/vim (vim) in auto mode
+update-alternatives: using /usr/bin/vim.basic to provide /usr/bin/vimdiff (vimdiff) in auto mode
+Processing triggers for man-db (2.13.1-1) ...
+Scanning processes...                                                                                                                       
+Scanning linux images...                                                                                                                    
+
+Running kernel seems to be up-to-date.
+
+No services need to be restarted.
+
+No containers need to be restarted.
+
+No user sessions are running outdated binaries.
+
+No VM guests are running outdated hypervisor (qemu) binaries on this host.
+11:39:39 [2] root@yapr Synology Debian /home/isbi  (unknown)  
+# nano /mnt/projects/nonagon/history
+13:25:34 [2] root@yapr Synology Debian /home/isbi  (unknown)  
+#
