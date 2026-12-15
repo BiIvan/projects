@@ -40,26 +40,26 @@ static double smoothstep(double edge0, double edge1, double x)
     return u * u * (3.0 - 2.0 * u);
 }
 
+/* HSV -> RGB, h в градусах 0..360, s и v в 0..1 */
+static void hsv_to_rgb(double h, double s, double v,
+                       double *r, double *g, double *b)
+{
+    double c  = v * s;
+    double hp = h / 60.0;
+    double x  = c * (1.0 - fabs(fmod(hp, 2.0) - 1.0));
+    double m  = v - c;
+    if      (hp < 1) { *r = c + m; *g = x + m; *b = m; }
+    else if (hp < 2) { *r = x + m; *g = c + m; *b = m; }
+    else if (hp < 3) { *r = m;     *g = c + m; *b = x + m; }
+    else if (hp < 4) { *r = m;     *g = x + m; *b = c + m; }
+    else if (hp < 5) { *r = x + m; *g = m;     *b = c + m; }
+    else             { *r = c + m; *g = m;     *b = x + m; }
+}
+
+/* цвет по шагу градиента: Hue = t * 360, S = 1, V = 1 */
 static void rainbow(double t, double *r, double *g, double *b)
 {
-    static const double anchors[][3] = {
-        {  0,   0,   0},   /* чёрный    */
-        {255,   0,   0},   /* красный   */
-        {255, 255,   0},   /* жёлтый    */
-        {  0, 255,   0},   /* зелёный   */
-        {  0, 255, 255},   /* голубой   */
-        {  0,   0, 255},   /* синий     */
-        {255,   0, 255},   /* пурпурный */
-        {255, 255, 255},   /* белый     */
-    };
-    int n = (int)(sizeof anchors / sizeof anchors[0]);
-    double f = clamp01(t) * (n - 1);
-    int i = (int)f;
-    if (i >= n - 1) i = n - 2;
-    double u = f - i;
-    *r = (anchors[i][0] * (1 - u) + anchors[i + 1][0] * u) / 255.0;
-    *g = (anchors[i][1] * (1 - u) + anchors[i + 1][1] * u) / 255.0;
-    *b = (anchors[i][2] * (1 - u) + anchors[i + 1][2] * u) / 255.0;
+    hsv_to_rgb(clamp01(t) * 360.0, 1.0, 1.0, r, g, b);
 }
 
 int main(void)
