@@ -15,7 +15,31 @@
 #define FADE_NEAR 3
 #define FADE_FAR  44
 #define SS        4            /* суперсэмплинг 4x4 */
-#define NBINS     512
+
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
+
+/* HSV -> RGB: H [0,360], S [0,1], V [0,1] — как в color_wheel */
+static void hsv_to_rgb(double h, double s, double v,
+                       unsigned char *r, unsigned char *g, unsigned char *b)
+{
+    double c = v * s;
+    double x = c * (1.0 - fabs(fmod(h / 60.0, 2.0) - 1.0));
+    double m = v - c;
+    double r1, g1, b1;
+
+    if      (h >=   0 && h <  60) { r1 = c; g1 = x; b1 = 0; }
+    else if (h >=  60 && h < 120) { r1 = x; g1 = c; b1 = 0; }
+    else if (h >= 120 && h < 180) { r1 = 0; g1 = c; b1 = x; }
+    else if (h >= 180 && h < 240) { r1 = 0; g1 = x; b1 = c; }
+    else if (h >= 240 && h < 300) { r1 = x; g1 = 0; b1 = c; }
+    else                          { r1 = c; g1 = 0; b1 = x; }
+
+    *r = (unsigned char)((r1 + m) * 255);
+    *g = (unsigned char)((g1 + m) * 255);
+    *b = (unsigned char)((b1 + m) * 255);
+}
 
 static double seg_dist(double px, double py,
                        double ax, double ay, double bx, double by)
@@ -40,28 +64,6 @@ static double smoothstep(double edge0, double edge1, double x)
     return u * u * (3.0 - 2.0 * u);
 }
 
-/* HSV -> RGB, h в градусах 0..360, s и v в 0..1 */
-static void hsv_to_rgb(double h, double s, double v,
-                       double *r, double *g, double *b)
-{
-    double c  = v * s;
-    double hp = h / 60.0;
-    double x  = c * (1.0 - fabs(fmod(hp, 2.0) - 1.0));
-    double m  = v - c;
-    if      (hp < 1) { *r = c + m; *g = x + m; *b = m; }
-    else if (hp < 2) { *r = x + m; *g = c + m; *b = m; }
-    else if (hp < 3) { *r = m;     *g = c + m; *b = x + m; }
-    else if (hp < 4) { *r = m;     *g = x + m; *b = c + m; }
-    else if (hp < 5) { *r = x + m; *g = m;     *b = c + m; }
-    else             { *r = c + m; *g = m;     *b = x + m; }
-}
-
-/* цвет по шагу градиента: Hue = t * 360, S = 1, V = 1 */
-static void rainbow(double t, double *r, double *g, double *b)
-{
-    hsv_to_rgb(clamp01(t) * 360.0, 1.0, 1.0, r, g, b);
-}
-
 int main(void)
 {
     Display *dpy = XOpenDisplay(NULL);
@@ -82,20 +84,11 @@ int main(void)
         vy[i] = RADIUS + RADIUS * sin(a);
     }
 
-    /* размах фигуры вдоль диагонали — для шкалы градиента */
-    double smin = 1e9, smax = -1e9;
-    for (int i = 0; i < N_SIDES; i++) {
-        double s = vx[i] + vy[i];
-        if (s < smin) smin = s;
-        if (s > smax) smax = s;
-    }
-
-    /* проход 1: альфа каждого пикселя (суперсэмплинг) */
-    float *amap = malloc(sizeof(float) * WIN * WIN);
-    if (!amap) { fprintf(stderr, "no memory\n"); return 1; }
+    /* пиксели фигуры: цвет как в цветовом круге, альфа — кайма */
+    char *data = calloc((size_t)WIN * WIN * 4, 1);
     for (int y = 0; y < WIN; y++)
         for (int x = 0; x < WIN; x++) {
-            double accA = 0;
+            double accR = 0, accG = 0, accB = 0, accA = 0;
             for (int sy = 0; sy < SS; sy++)
                 for (int sx = 0; sx < SS; sx++) {
                     double px = x + (sx + 0.5) / SS;
@@ -111,57 +104,41 @@ int main(void)
                         if (d < dist) dist = d;
                     }
                     if (!inside) continue;
-                    accA += smoothstep(FADE_NEAR, FADE_FAR, dist);
+                    double alpha = smoothstep(FADE_NEAR, FADE_FAR, dist);
+
+                    /* палитра цветного круга: угол -> оттенок,
+                       расстояние от центра -> насыщенность */
+                    double dx = px - RADIUS;
+                    double dy = py - RADIUS;
+                    double dist_c = sqrt(dx * dx + dy * dy);
+                    double angle = atan2(dy, dx) * 180.0 / M_PI;
+                    angle += 30.0;              /* границы секторов на вершины */
+                    if (angle < 0)   angle += 360.0;
+                    if (angle >= 360.0) angle -= 360.0;
+                    double sat = clamp01(dist_c / RADIUS);
+
+                    unsigned char r, g, b;
+                    hsv_to_rgb(angle, sat, 1.0, &r, &g, &b);
+                    accR += r * alpha;      /* premultiplied alpha */
+                    accG += g * alpha;
+                    accB += b * alpha;
+                    accA += alpha;
                 }
-            amap[y * WIN + x] = (float)(accA / (SS * SS));
-        }
-
-    /* гистограмма видимой (альфа-взвешенной) площади по диагонали */
-    double hist[NBINS];
-    memset(hist, 0, sizeof hist);
-    for (int y = 0; y < WIN; y++)
-        for (int x = 0; x < WIN; x++) {
-            double a = amap[y * WIN + x];
-            if (a <= 0) continue;
-            double s = (x + 0.5) + (y + 0.5);
-            int bin = (int)(((s - smin) / (smax - smin)) * NBINS);
-            if (bin < 0) bin = 0;
-            if (bin >= NBINS) bin = NBINS - 1;
-            hist[bin] += a;
-        }
-
-    double total = 0;
-    for (int i = 0; i < NBINS; i++) total += hist[i];
-    if (total <= 0) total = 1;
-
-    /* LUT: диагональ -> t, чтобы каждый цветовой отрезок
-       занимал равную видимую площадь */
-    double t_lut[NBINS];
-    double cum = 0;
-    for (int i = 0; i < NBINS; i++) {
-        t_lut[i] = (cum + hist[i] * 0.5) / total;
-        cum += hist[i];
-    }
-
-    /* проход 2: цвет по LUT, премультиплицированная альфа */
-    char *data = calloc((size_t)WIN * WIN * 4, 1);
-    for (int y = 0; y < WIN; y++)
-        for (int x = 0; x < WIN; x++) {
-            double a = amap[y * WIN + x];
+            double inv = 1.0 / (SS * SS);
+            accR *= inv; accG *= inv; accB *= inv; accA *= inv;
             unsigned char *p = (unsigned char *)data + 4 * (y * WIN + x);
-            if (a <= 0) continue;
-            double s = (x + 0.5) + (y + 0.5);
-            int bin = (int)(((s - smin) / (smax - smin)) * NBINS);
-            if (bin < 0) bin = 0;
-            if (bin >= NBINS) bin = NBINS - 1;
-            double r, g, bl;
-            rainbow(t_lut[bin], &r, &g, &bl);
-            p[0] = (unsigned char)(bl * a * 255 + 0.5);   /* B */
-            p[1] = (unsigned char)(g  * a * 255 + 0.5);   /* G */
-            p[2] = (unsigned char)(r  * a * 255 + 0.5);   /* R */
-            p[3] = (unsigned char)(a  * 255 + 0.5);       /* A */
+            int ir = (int)(accR + 0.5);
+            int ig = (int)(accG + 0.5);
+            int ib = (int)(accB + 0.5);
+            int ia = (int)(accA * 255 + 0.5);
+            if (ir > 255) ir = 255;
+            if (ig > 255) ig = 255;
+            if (ib > 255) ib = 255;
+            p[0] = (unsigned char)ib;   /* B */
+            p[1] = (unsigned char)ig;   /* G */
+            p[2] = (unsigned char)ir;   /* R */
+            p[3] = (unsigned char)ia;   /* A */
         }
-    free(amap);
 
     XImage *img = XCreateImage(dpy, vinfo.visual, 32, ZPixmap, 0,
                                data, WIN, WIN, 32, WIN * 4);
