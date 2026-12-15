@@ -1,7 +1,8 @@
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <math.h>
+#include <pthread.h>
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
 #include <X11/Xatom.h>
@@ -64,6 +65,72 @@ static double smoothstep(double edge0, double edge1, double x)
     return u * u * (3.0 - 2.0 * u);
 }
 
+typedef struct {
+    int y0, y1;              /* диапазон строк [y0, y1) этого потока */
+    const double *vx, *vy;
+    char *data;
+} job_t;
+
+/* рендер своих строк — тело пиксельного цикла целиком */
+static void *render_rows(void *arg)
+{
+    job_t *j = arg;
+    for (int y = j->y0; y < j->y1; y++)
+        for (int x = 0; x < WIN; x++) {
+            double accR = 0, accG = 0, accB = 0, accA = 0;
+            for (int sy = 0; sy < SS; sy++)
+                for (int sx = 0; sx < SS; sx++) {
+                    double px = x + (sx + 0.5) / SS;
+                    double py = y + (sy + 0.5) / SS;
+                    int inside = 1;
+                    double dist = 1e9;
+                    for (int i = 0; i < N_SIDES; i++) {
+                        int jn = (i + 1) % N_SIDES;
+                        double cross = (j->vx[jn] - j->vx[i]) * (py - j->vy[i])
+                                     - (j->vy[jn] - j->vy[i]) * (px - j->vx[i]);
+                        if (cross < 0) inside = 0;
+                        double d = seg_dist(px, py,
+                                            j->vx[i], j->vy[i],
+                                            j->vx[jn], j->vy[jn]);
+                        if (d < dist) dist = d;
+                    }
+                    if (!inside) continue;
+                    double alpha = smoothstep(FADE_NEAR, FADE_FAR, dist);
+
+                    double dx = px - RADIUS;
+                    double dy = py - RADIUS;
+                    double dist_c = sqrt(dx * dx + dy * dy);
+                    double angle = atan2(dy, dx) * 180.0 / M_PI;
+                    angle += 30.0;              /* границы секторов на вершины */
+                    if (angle < 0)     angle += 360.0;
+                    if (angle >= 360.0) angle -= 360.0;
+                    double sat = clamp01(dist_c / RADIUS);
+
+                    unsigned char r, g, b;
+                    hsv_to_rgb(angle, sat, 1.0, &r, &g, &b);
+                    accR += r * alpha;      /* premultiplied alpha */
+                    accG += g * alpha;
+                    accB += b * alpha;
+                    accA += alpha;
+                }
+            double inv = 1.0 / (SS * SS);
+            accR *= inv; accG *= inv; accB *= inv; accA *= inv;
+            unsigned char *p = (unsigned char *)j->data + 4 * (y * WIN + x);
+            int ir = (int)(accR + 0.5);
+            int ig = (int)(accG + 0.5);
+            int ib = (int)(accB + 0.5);
+            int ia = (int)(accA * 255 + 0.5);
+            if (ir > 255) ir = 255;
+            if (ig > 255) ig = 255;
+            if (ib > 255) ib = 255;
+            p[0] = (unsigned char)ib;   /* B */
+            p[1] = (unsigned char)ig;   /* G */
+            p[2] = (unsigned char)ir;   /* R */
+            p[3] = (unsigned char)ia;   /* A */
+        }
+    return NULL;
+}
+
 int main(void)
 {
     Display *dpy = XOpenDisplay(NULL);
@@ -84,61 +151,26 @@ int main(void)
         vy[i] = RADIUS + RADIUS * sin(a);
     }
 
-    /* пиксели фигуры: цвет как в цветовом круге, альфа — кайма */
     char *data = calloc((size_t)WIN * WIN * 4, 1);
-    for (int y = 0; y < WIN; y++)
-        for (int x = 0; x < WIN; x++) {
-            double accR = 0, accG = 0, accB = 0, accA = 0;
-            for (int sy = 0; sy < SS; sy++)
-                for (int sx = 0; sx < SS; sx++) {
-                    double px = x + (sx + 0.5) / SS;
-                    double py = y + (sy + 0.5) / SS;
-                    int inside = 1;
-                    double dist = 1e9;
-                    for (int i = 0; i < N_SIDES; i++) {
-                        int j = (i + 1) % N_SIDES;
-                        double cross = (vx[j] - vx[i]) * (py - vy[i])
-                                     - (vy[j] - vy[i]) * (px - vx[i]);
-                        if (cross < 0) inside = 0;
-                        double d = seg_dist(px, py, vx[i], vy[i], vx[j], vy[j]);
-                        if (d < dist) dist = d;
-                    }
-                    if (!inside) continue;
-                    double alpha = smoothstep(FADE_NEAR, FADE_FAR, dist);
 
-                    /* палитра цветного круга: угол -> оттенок,
-                       расстояние от центра -> насыщенность */
-                    double dx = px - RADIUS;
-                    double dy = py - RADIUS;
-                    double dist_c = sqrt(dx * dx + dy * dy);
-                    double angle = atan2(dy, dx) * 180.0 / M_PI;
-                    angle += 30.0;              /* границы секторов на вершины */
-                    if (angle < 0)   angle += 360.0;
-                    if (angle >= 360.0) angle -= 360.0;
-                    double sat = clamp01(dist_c / RADIUS);
-
-                    unsigned char r, g, b;
-                    hsv_to_rgb(angle, sat, 1.0, &r, &g, &b);
-                    accR += r * alpha;      /* premultiplied alpha */
-                    accG += g * alpha;
-                    accB += b * alpha;
-                    accA += alpha;
-                }
-            double inv = 1.0 / (SS * SS);
-            accR *= inv; accG *= inv; accB *= inv; accA *= inv;
-            unsigned char *p = (unsigned char *)data + 4 * (y * WIN + x);
-            int ir = (int)(accR + 0.5);
-            int ig = (int)(accG + 0.5);
-            int ib = (int)(accB + 0.5);
-            int ia = (int)(accA * 255 + 0.5);
-            if (ir > 255) ir = 255;
-            if (ig > 255) ig = 255;
-            if (ib > 255) ib = 255;
-            p[0] = (unsigned char)ib;   /* B */
-            p[1] = (unsigned char)ig;   /* G */
-            p[2] = (unsigned char)ir;   /* R */
-            p[3] = (unsigned char)ia;   /* A */
-        }
+    /* рендер в 4 потоках по диапазонам строк */
+    enum { NTHREADS = 4 };
+    pthread_t th[NTHREADS];
+    job_t jobs[NTHREADS];
+    int chunk = (WIN + NTHREADS - 1) / NTHREADS;
+    for (int i = 0; i < NTHREADS; i++) {
+        jobs[i].y0 = i * chunk;
+        jobs[i].y1 = jobs[i].y0 + chunk;
+        if (jobs[i].y1 > WIN) jobs[i].y1 = WIN;
+        jobs[i].vx = vx;
+        jobs[i].vy = vy;
+        jobs[i].data = data;
+        if (jobs[i].y0 < jobs[i].y1)
+            pthread_create(&th[i], NULL, render_rows, &jobs[i]);
+    }
+    for (int i = 0; i < NTHREADS; i++)
+        if (jobs[i].y0 < jobs[i].y1)
+            pthread_join(th[i], NULL);
 
     XImage *img = XCreateImage(dpy, vinfo.visual, 32, ZPixmap, 0,
                                data, WIN, WIN, 32, WIN * 4);
