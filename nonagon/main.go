@@ -22,8 +22,8 @@ func main() {
 	}
 	defer C.nonagon_close(h)
 
-	time.Sleep(5 * time.Second)
-	C.nonagon_move(h, C.int(100), C.int(100))
+	/*	time.Sleep(5 * time.Second)
+		C.nonagon_move(h, C.int(100), C.int(100))*/
 
 	for C.nonagon_done(h) == 1 {
 		time.Sleep(100 * time.Millisecond)
