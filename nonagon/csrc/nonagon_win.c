@@ -133,6 +133,8 @@ typedef struct {
     volatile LONG running;
     int dragging, offx, offy;
     int wx, wy;
+    int vminx, vminy;      /* левый верхний угол виртуального экрана */
+    int vmaxx, vmaxy;      /* правый нижний + 1 */
 } nonagon_t;
 
 static nonagon_t *g_n;   /* для клавиатурного хука (один инстанс на процесс) */
@@ -194,10 +196,10 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             ClientToScreen(hwnd, &pt);
             int nx = pt.x - n->offx;
             int ny = pt.y - n->offy;
-            if (nx < 0) nx = 0;
-            if (ny < 0) ny = 0;
-            if (nx > GetSystemMetrics(SM_CXSCREEN) - WIN) nx = GetSystemMetrics(SM_CXSCREEN) - WIN;
-            if (ny > GetSystemMetrics(SM_CYSCREEN) - WIN) ny = GetSystemMetrics(SM_CYSCREEN) - WIN;
+            if (nx < n->vminx) nx = n->vminx;
+            if (ny < n->vminy) ny = n->vminy;
+            if (nx > n->vmaxx - WIN) nx = n->vmaxx - WIN;
+            if (ny > n->vmaxy - WIN) ny = n->vmaxy - WIN;
             if (nx != n->wx || ny != n->wy) {
                 n->wx = nx; n->wy = ny;
                 SetWindowPos(hwnd, NULL, nx, ny, 0, 0,
@@ -296,8 +298,12 @@ void *nonagon_init(void)
         vx[i] = RADIUS + RADIUS * cos(a);
         vy[i] = RADIUS + RADIUS * sin(a);
     }
-    n->wx = (Wscr - WIN) / 2;
-    n->wy = (Hscr - WIN) / 2;
+    n->wx = (GetSystemMetrics(SM_CXSCREEN) - WIN) / 2;   /* центр основного */
+    n->wy = (GetSystemMetrics(SM_CYSCREEN) - WIN) / 2;
+    n->vminx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    n->vminy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    n->vmaxx = n->vminx + GetSystemMetrics(SM_CXVIRTUALSCREEN);
+    n->vmaxy = n->vminy + GetSystemMetrics(SM_CYVIRTUALSCREEN);
     char *data = calloc((size_t)WIN * WIN * 4, 1);
     {
         enum { NTHREADS = 4 };
@@ -340,10 +346,10 @@ void nonagon_move(void *handle, int x, int y)
     nonagon_t *n = handle;
     if (!n) return;
     EnterCriticalSection(&n->lock);
-    if (x < 0) x = 0;
-    if (y < 0) y = 0;
-    if (x > GetSystemMetrics(SM_CXSCREEN) - WIN) x = GetSystemMetrics(SM_CXSCREEN) - WIN;
-    if (y > GetSystemMetrics(SM_CYSCREEN) - WIN) y = GetSystemMetrics(SM_CYSCREEN) - WIN;
+    if (x < n->vminx) x = n->vminx;
+    if (y < n->vminy) y = n->vminy;
+    if (x > n->vmaxx - WIN) x = n->vmaxx - WIN;
+    if (y > n->vmaxy - WIN) y = n->vmaxy - WIN;
     int changed = (x != n->wx || y != n->wy);
     if (changed) { n->wx = x; n->wy = y; }
     LeaveCriticalSection(&n->lock);
