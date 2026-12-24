@@ -9,19 +9,22 @@
 #include <X11/keysym.h>
 #include <X11/extensions/shape.h>
 
-#define N_SIDES   9
-#define DIAMETER  234
-#define RADIUS    (DIAMETER / 2)
-#define WIN       DIAMETER
-#define MIN_SIZE  9
-#define ZOOM_STEP 1.25
 #define FADE_NEAR 3
-#define FADE_FAR  44
+#define MIN_SIZE  9
+#define N_SIDES   9
 #define SS        4            /* суперсэмплинг 4x4 */
+#define FADE_FAR  44
+#define DIAMETER  234
+#define OTH_TTL_MS 100
+#define ZOOM_STEP 1.25
+#define WIN       DIAMETER
+#define RADIUS    (DIAMETER / 2)
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
 #endif
+
+typedef struct { int x, y, size; } rect2_t;
 
 typedef struct {
   Display *dpy;
@@ -37,7 +40,16 @@ typedef struct {
   int running;
   pthread_t ev_thread;
   pthread_mutex_t lock;
+  rect2_t oth[64];          /* кэш чужих прямоугольников */
+  int oth_cnt;
+  long oth_tick;            /* время последнего обновления, мс */
 } nonagon_t;
+
+static long now_ms(void){
+  struct timespec t;
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  return (long)t.tv_sec * 1000L + t.tv_nsec / 1000000L;
+}
 
 static void hsv_to_rgb(double h, double s, double v,
                      unsigned char *r, unsigned char *g, unsigned char *b){
@@ -109,7 +121,6 @@ static void *render_rows(void *arg){
           }
           if (!inside) continue;
           double alpha = smoothstep(fn, ff, dist);
-
           double dx = px - rad;
           double dy = py - rad;
           double dist_c = sqrt(dx * dx + dy * dy);
@@ -184,11 +195,86 @@ static int point_in_nonagon(int x, int y){
   return 1;
 }
 
-static void clamp_pos(nonagon_t *n, int *x, int *y){
+static int read_others(nonagon_t *n, rect2_t *out, int max){
+  Window root = DefaultRootWindow(n->dpy), dummy;
+  Window *kids = NULL;
+  unsigned int nkids = 0;
+  if (!XQueryTree(n->dpy, root, &root, &dummy, &kids, &nkids))
+    return 0;
+  int cnt = 0;
+  for (unsigned int i = 0; i < nkids && cnt < max; i++) {
+    if (kids[i] == n->w) continue;
+    XClassHint ch; memset(&ch, 0, sizeof ch);
+    if (!XGetClassHint(n->dpy, kids[i], &ch)) continue;
+    int ours = ch.res_class && strcmp(ch.res_class, "NonagonOverlay") == 0;
+    if (ch.res_name)  XFree(ch.res_name);
+    if (ch.res_class) XFree(ch.res_class);
+    if (!ours) continue;
+    XWindowAttributes wa;
+    if (!XGetWindowAttributes(n->dpy, kids[i], &wa)) continue;
+    if (wa.map_state != IsViewable) continue;
+    out[cnt].x = wa.x;
+    out[cnt].y = wa.y;
+    out[cnt].size = wa.width;
+    cnt++;
+  }
+  if (kids) XFree(kids);
+  return cnt;
+}
+
+/* выталкивание из пересечения по оси минимального проникновения */
+static void avoid_rects(int *x, int *y, int size, const rect2_t *oth, int cnt){
+  for (int i = 0; i < cnt; i++) {
+    int ox = oth[i].x, oy = oth[i].y, os = oth[i].size;
+    if (*x + size <= ox || ox + os <= *x ||
+        *y + size <= oy || oy + os <= *y)
+      continue;                          /* нет пересечения */
+    int pl = (ox + os) - *x;               /* сдвинуть влево */
+    int pr = (*x + size) - ox;             /* вправо */
+    int pu = (oy + os) - *y;               /* вверх */
+    int pd = (*y + size) - oy;             /* вниз */
+    int m = pl;
+    if (pr < m) m = pr;
+    if (pu < m) m = pu;
+    if (pd < m) m = pd;
+    if (m == pl)       *x -= pl;
+    else if (m == pr)  *x += pr;
+    else if (m == pu)  *y -= pu;
+    else               *y += pd;
+  }
+}
+
+/* clamp_pos вызывается ТОЛЬКО вне n->lock:
+   внутри делает XQueryTree и другие Xlib-вызовы */
+static void clamp_pos(nonagon_t *n, int *x, int *y, int size){
   if (*x < n->vminx) *x = n->vminx;
   if (*y < n->vminy) *y = n->vminy;
-  if (*x > n->vmaxx - n->size) *x = n->vmaxx - n->size;
-  if (*y > n->vmaxy - n->size) *y = n->vmaxy - n->size;
+  if (*x > n->vmaxx - size) *x = n->vmaxx - size;
+  if (*y > n->vmaxy - size) *y = n->vmaxy - size;
+  long tm = now_ms();
+  rect2_t buf[64];
+  int cnt;
+  pthread_mutex_lock(&n->lock);
+  int stale = (tm - n->oth_tick >= OTH_TTL_MS);
+  cnt = n->oth_cnt;
+  if (!stale && cnt)
+    memcpy(buf, n->oth, sizeof(rect2_t) * (size_t)cnt);
+  pthread_mutex_unlock(&n->lock);
+  if (stale) {
+    cnt = read_others(n, buf, 64);          /* Xlib-вызовы, вне блокировки */
+    pthread_mutex_lock(&n->lock);
+    memcpy(n->oth, buf, sizeof(rect2_t) * (size_t)cnt);
+    n->oth_cnt = cnt;
+    n->oth_tick = tm;
+    pthread_mutex_unlock(&n->lock);
+  }
+  if (cnt) {
+    avoid_rects(x, y, size, buf, cnt);
+    if (*x < n->vminx) *x = n->vminx;
+    if (*y < n->vminy) *y = n->vminy;
+    if (*x > n->vmaxx - size) *x = n->vmaxx - size;
+    if (*y > n->vmaxy - size) *y = n->vmaxy - size;
+  }
 }
 
 /* перерендер под новый размер: вызывается только из event_loop */
@@ -201,10 +287,7 @@ static void apply_size(nonagon_t *n, int ns){
   int cx = n->wx + old / 2;
   int cy = n->wy + old / 2;
   int nx = cx - ns / 2, ny = cy - ns / 2;
-  if (nx < n->vminx) nx = n->vminx;
-  if (ny < n->vminy) ny = n->vminy;
-  if (nx > n->vmaxx - ns) nx = n->vmaxx - ns;
-  if (ny > n->vmaxy - ns) ny = n->vmaxy - ns;
+  clamp_pos(n, &nx, &ny, ns);
   pthread_mutex_lock(&n->lock);
   if (n->dragging) {
     n->offx = (int)((double)n->offx * ns / old + 0.5);
@@ -324,7 +407,10 @@ static void *event_loop(void *arg){
         int nx = ev.xmotion.x_root - offx;
         int ny = ev.xmotion.y_root - offy;
         pthread_mutex_lock(&n->lock);
-        clamp_pos(n, &nx, &ny);
+        int size = n->size;
+        pthread_mutex_unlock(&n->lock);
+        clamp_pos(n, &nx, &ny, size);        /* вне блокировки */
+        pthread_mutex_lock(&n->lock);
         int changed = (nx != n->wx || ny != n->wy);
         if (changed) { n->wx = nx; n->wy = ny; }
         pthread_mutex_unlock(&n->lock);
@@ -393,6 +479,7 @@ void *nonagon_init(void){
   swa.border_pixel = 0;
   n->wx = (n->Wscr - WIN) / 2;
   n->wy = (n->Hscr - WIN) / 2;
+  clamp_pos(n, &n->wx, &n->wy, WIN);
   n->w = XCreateWindow(n->dpy, RootWindow(n->dpy, n->scr),
                        n->wx, n->wy, WIN, WIN, 0, 32, InputOutput,
                        n->vinfo.visual,
@@ -405,6 +492,10 @@ void *nonagon_init(void){
     free(n);
     return NULL;
   }
+  XClassHint ch;
+  ch.res_name  = (char *)"nonagon";
+  ch.res_class = (char *)"NonagonOverlay";
+  XSetClassHint(n->dpy, n->w, &ch);
   Atom wt   = XInternAtom(n->dpy, "_NET_WM_WINDOW_TYPE", False);
   Atom dock = XInternAtom(n->dpy, "_NET_WM_WINDOW_TYPE_DOCK", False);
   XChangeProperty(n->dpy, n->w, wt, XA_ATOM, 32, PropModeReplace,
@@ -436,8 +527,11 @@ void nonagon_move(void *handle, int x, int y){
   nonagon_t *n = handle;
   if (!n) return;
   pthread_mutex_lock(&n->lock);
-  if (!n->running) { pthread_mutex_unlock(&n->lock); return; }
-  clamp_pos(n, &x, &y);
+  int running = n->running, size = n->size;
+  pthread_mutex_unlock(&n->lock);
+  if (!running) return;
+  clamp_pos(n, &x, &y, size);                /* вне блокировки */
+  pthread_mutex_lock(&n->lock);
   int changed = (x != n->wx || y != n->wy);
   if (changed) { n->wx = x; n->wy = y; }
   pthread_mutex_unlock(&n->lock);
@@ -469,3 +563,4 @@ void nonagon_close(void *handle){
   pthread_mutex_destroy(&n->lock);
   free(n);
 }
+

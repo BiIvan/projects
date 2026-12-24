@@ -15,6 +15,7 @@
 #define FADE_FAR  44
 #define MIN_SIZE   9
 #define DIAMETER  234
+#define OTH_TTL_MS 100
 #define ZOOM_STEP  1.25  
 #define WIN       DIAMETER
 #define RADIUS    (DIAMETER / 2)
@@ -64,6 +65,58 @@ static double smoothstep(double edge0, double edge1, double x){
 static double vx[N_SIDES], vy[N_SIDES];
 
 typedef struct { int y0, y1; int size; unsigned char *data; } job_t;
+
+typedef struct { nonagon_t *n; rect2_t v[64]; int cnt; } others_t;
+
+static BOOL CALLBACK enum_other(HWND hwnd, LPARAM lp){
+  others_t *o = (others_t *)lp;
+  if (o->cnt >= 64) return TRUE;
+  if (o->n && hwnd == o->n->hwnd) return TRUE;
+  wchar_t cls[64] = {0};
+  if (!GetClassNameW(hwnd, cls, 64) || wcscmp(cls, L"NonagonOverlay") != 0)
+    return TRUE;
+  RECT r;
+  if (!GetWindowRect(hwnd, &r)) return TRUE;
+  o->v[o->cnt].x = r.left;
+  o->v[o->cnt].y = r.top;
+  o->v[o->cnt].size = r.right - r.left;
+  o->cnt++;
+  return TRUE;
+}
+
+/* границы экрана + столкновения с чужими инстансами */
+static void clamp_all(nonagon_t *n, int *x, int *y, int size){
+  if (*x < n->vminx) *x = n->vminx;
+  if (*y < n->vminy) *y = n->vminy;
+  if (*x > n->vmaxx - size) *x = n->vmaxx - size;
+  if (*y > n->vmaxy - size) *y = n->vmaxy - size;
+  ULONGLONG now = GetTickCount64();
+  EnterCriticalSection(&n->lock);
+  int stale = (now - n->oth_tick >= OTH_TTL_MS);
+  int cnt = n->oth_cnt;
+  rect2_t buf[64];
+  if (!stale) memcpy(buf, n->oth, sizeof(rect2_t) * (size_t)cnt);
+  LeaveCriticalSection(&n->lock);
+  if (stale) {
+    others_t o; memset(&o, 0, sizeof o);
+    o.n = n;
+    EnumWindows(enum_other, (LPARAM)&o);       /* вне CS */
+    EnterCriticalSection(&n->lock);
+    memcpy(n->oth, o.v, sizeof(rect2_t) * (size_t)o.cnt);
+    n->oth_cnt = o.cnt;
+    n->oth_tick = now;
+    cnt = o.cnt;
+    memcpy(buf, o.v, sizeof(rect2_t) * (size_t)cnt);
+    LeaveCriticalSection(&n->lock);
+  }
+  if (cnt) {
+    avoid_rects(x, y, size, buf, cnt);
+    if (*x < n->vminx) *x = n->vminx;
+    if (*y < n->vminy) *y = n->vminy;
+    if (*x > n->vmaxx - size) *x = n->vmaxx - size;
+    if (*y > n->vmaxy - size) *y = n->vmaxy - size;
+  }
+}
 
 static DWORD WINAPI render_rows(LPVOID arg){
   job_t *j = arg;
@@ -171,6 +224,9 @@ typedef struct {
   int size;      
   int vminx, vminy;
   int vmaxx, vmaxy;
+  rect2_t oth[64];
+  int oth_cnt;
+  ULONGLONG oth_tick;
 } nonagon_t;
 
 static nonagon_t *g_n;   
@@ -183,16 +239,37 @@ static int max_size(void){
   return (s < MIN_SIZE) ? MIN_SIZE : s;
 }
 
+typedef struct { int x, y, size; } rect2_t;
+
+/* выталкивание из пересечения по оси минимального проникновения */
+static void avoid_rects(int *x, int *y, int size, const rect2_t *oth, int cnt){
+  for (int i = 0; i < cnt; i++) {
+    int ox = oth[i].x, oy = oth[i].y, os = oth[i].size;
+    if (*x + size <= ox || ox + os <= *x ||
+      *y + size <= oy || oy + os <= *y)
+      continue;                          /* нет пересечения */
+    int pl = (ox + os) - *x;               /* сдвинуть влево */
+    int pr = (*x + size) - ox;             /* вправо */
+    int pu = (oy + os) - *y;               /* вверх */
+    int pd = (*y + size) - oy;             /* вниз */
+    int m = pl;
+    if (pr < m) m = pr;
+    if (pu < m) m = pu;
+    if (pd < m) m = pd;
+    if (m == pl)       *x -= pl;
+    else if (m == pr)  *x += pr;
+    else if (m == pu)  *y -= pu;
+    else               *y += pd;
+  }
+}
+
 static void apply_size(nonagon_t *n, int ns){
   unsigned char *px = render_texture(ns);
   if (!px) return;
   int cx = n->wx + n->size / 2;
   int cy = n->wy + n->size / 2;
   int nx = cx - ns / 2, ny = cy - ns / 2;
-  if (nx < n->vminx) nx = n->vminx;
-  if (ny < n->vminy) ny = n->vminy;
-  if (nx > n->vmaxx - ns) nx = n->vmaxx - ns;
-  if (ny > n->vmaxy - ns) ny = n->vmaxy - ns;
+  clamp_all(n, &nx, &ny, ns);
   if (n->dragging) {
     n->offx = (int)((double)n->offx * ns / n->size + 0.5);
     n->offy = (int)((double)n->offy * ns / n->size + 0.5);
@@ -313,10 +390,7 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp){
       ClientToScreen(hwnd, &pt);
       int nx = pt.x - n->offx;
       int ny = pt.y - n->offy;
-      if (nx < n->vminx) nx = n->vminx;
-      if (ny < n->vminy) ny = n->vminy;
-      if (nx > n->vmaxx - n->size) nx = n->vmaxx - n->size;
-      if (ny > n->vmaxy - n->size) ny = n->vmaxy - n->size;
+      clamp_all(n, &nx, &ny, n->size);
       if (nx != n->wx || ny != n->wy) {
         n->wx = nx; n->wy = ny;
         SetWindowPos(hwnd, NULL, nx, ny, 0, 0,
@@ -406,12 +480,13 @@ void *nonagon_init(void){
   n->running = 1;
   InitializeCriticalSection(&n->lock);
   SetProcessDPIAware();
-  n->wx = (GetSystemMetrics(SM_CXSCREEN) - WIN) / 2; 
-  n->wy = (GetSystemMetrics(SM_CYSCREEN) - WIN) / 2;
   n->vminx = GetSystemMetrics(SM_XVIRTUALSCREEN);
   n->vminy = GetSystemMetrics(SM_YVIRTUALSCREEN);
   n->vmaxx = n->vminx + GetSystemMetrics(SM_CXVIRTUALSCREEN);
   n->vmaxy = n->vminy + GetSystemMetrics(SM_CYVIRTUALSCREEN);
+  n->wx = (GetSystemMetrics(SM_CXSCREEN) - WIN) / 2; 
+  n->wy = (GetSystemMetrics(SM_CYSCREEN) - WIN) / 2;
+  clamp_all(n, &n->wx, &n->wy, WIN);
   n->pixels = render_texture(WIN);
   if (!n->pixels) {
     DeleteCriticalSection(&n->lock);
@@ -440,11 +515,8 @@ void *nonagon_init(void){
 void nonagon_move(void *handle, int x, int y){
   nonagon_t *n = handle;
   if (!n) return;
+  clamp_all(n, &x, &y, n->size);        /* вне CS */
   EnterCriticalSection(&n->lock);
-  if (x < n->vminx) x = n->vminx;
-  if (y < n->vminy) y = n->vminy;
-  if (x > n->vmaxx - n->size) x = n->vmaxx - n->size;
-  if (y > n->vmaxy - n->size) y = n->vmaxy - n->size;
   int changed = (x != n->wx || y != n->wy);
   if (changed) { n->wx = x; n->wy = y; }
   LeaveCriticalSection(&n->lock);
@@ -470,5 +542,7 @@ void nonagon_close(void *handle){
   free(n);
   g_n = NULL;
 }
+
+
 
 
