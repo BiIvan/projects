@@ -1,3 +1,4 @@
+// csrc/nonagon_win.c
 #define UNICODE
 #define _UNICODE
 #include <math.h>
@@ -15,11 +16,11 @@
 #define FADE_FAR  44
 #define MIN_SIZE   9
 #define DIAMETER  234
-#define OTH_TTL_MS 100
-#define ZOOM_STEP  1.25  
+#define ZOOM_STEP  1.25
 #define WIN       DIAMETER
 #define RADIUS    (DIAMETER / 2)
-#define WM_APP_ZOOM (WM_APP + 1) 
+#define WM_APP_ZOOM (WM_APP + 1)
+#define OTH_TTL_MS 100
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -66,64 +67,12 @@ static double vx[N_SIDES], vy[N_SIDES];
 
 typedef struct { int y0, y1; int size; unsigned char *data; } job_t;
 
-typedef struct { nonagon_t *n; rect2_t v[64]; int cnt; } others_t;
-
-static BOOL CALLBACK enum_other(HWND hwnd, LPARAM lp){
-  others_t *o = (others_t *)lp;
-  if (o->cnt >= 64) return TRUE;
-  if (o->n && hwnd == o->n->hwnd) return TRUE;
-  wchar_t cls[64] = {0};
-  if (!GetClassNameW(hwnd, cls, 64) || wcscmp(cls, L"NonagonOverlay") != 0)
-    return TRUE;
-  RECT r;
-  if (!GetWindowRect(hwnd, &r)) return TRUE;
-  o->v[o->cnt].x = r.left;
-  o->v[o->cnt].y = r.top;
-  o->v[o->cnt].size = r.right - r.left;
-  o->cnt++;
-  return TRUE;
-}
-
-/* границы экрана + столкновения с чужими инстансами */
-static void clamp_all(nonagon_t *n, int *x, int *y, int size){
-  if (*x < n->vminx) *x = n->vminx;
-  if (*y < n->vminy) *y = n->vminy;
-  if (*x > n->vmaxx - size) *x = n->vmaxx - size;
-  if (*y > n->vmaxy - size) *y = n->vmaxy - size;
-  ULONGLONG now = GetTickCount64();
-  EnterCriticalSection(&n->lock);
-  int stale = (now - n->oth_tick >= OTH_TTL_MS);
-  int cnt = n->oth_cnt;
-  rect2_t buf[64];
-  if (!stale) memcpy(buf, n->oth, sizeof(rect2_t) * (size_t)cnt);
-  LeaveCriticalSection(&n->lock);
-  if (stale) {
-    others_t o; memset(&o, 0, sizeof o);
-    o.n = n;
-    EnumWindows(enum_other, (LPARAM)&o);       /* вне CS */
-    EnterCriticalSection(&n->lock);
-    memcpy(n->oth, o.v, sizeof(rect2_t) * (size_t)o.cnt);
-    n->oth_cnt = o.cnt;
-    n->oth_tick = now;
-    cnt = o.cnt;
-    memcpy(buf, o.v, sizeof(rect2_t) * (size_t)cnt);
-    LeaveCriticalSection(&n->lock);
-  }
-  if (cnt) {
-    avoid_rects(x, y, size, buf, cnt);
-    if (*x < n->vminx) *x = n->vminx;
-    if (*y < n->vminy) *y = n->vminy;
-    if (*x > n->vmaxx - size) *x = n->vmaxx - size;
-    if (*y > n->vmaxy - size) *y = n->vmaxy - size;
-  }
-}
-
 static DWORD WINAPI render_rows(LPVOID arg){
   job_t *j = arg;
   int size = j->size;
   double rad = RADIUS     * size / (double)WIN;
   double fn  = FADE_NEAR  * size / (double)WIN;
-  double ff  = FADE_FAR   * size / (double)WIN; 
+  double ff  = FADE_FAR   * size / (double)WIN;
   for (int y = j->y0; y < j->y1; y++)
   for (int x = 0; x < size; x++) {
     double accR = 0, accG = 0, accB = 0, accA = 0;
@@ -147,13 +96,13 @@ static DWORD WINAPI render_rows(LPVOID arg){
         double dy = py - rad;
         double dist_c = sqrt(dx * dx + dy * dy);
         double angle = atan2(dy, dx) * 180.0 / M_PI;
-        angle += 30.0; 
-        if (angle < 0)     angle += 360.0;
+        angle += 30.0;
+        if (angle < 0)      angle += 360.0;
         if (angle >= 360.0) angle -= 360.0;
         double sat = clamp01(dist_c / rad);
         unsigned char r, g, b;
         hsv_to_rgb(angle, sat, 1.0, &r, &g, &b);
-        accR += r; 
+        accR += r;
         accG += g;
         accB += b;
         accA += alpha;
@@ -210,6 +159,8 @@ static unsigned char *render_texture(int size){
   return data;
 }
 
+typedef struct { int x, y, size; } rect2_t;
+
 typedef struct {
   HWND hwnd;
   HHOOK kbhook;
@@ -221,32 +172,30 @@ typedef struct {
   volatile LONG running;
   int dragging, offx, offy;
   int wx, wy;
-  int size;      
+  int size;
   int vminx, vminy;
   int vmaxx, vmaxy;
-  rect2_t oth[64];
+  rect2_t oth[64];          /* кэш чужих прямоугольников */
   int oth_cnt;
-  ULONGLONG oth_tick;
+  ULONGLONG oth_tick;       /* время последнего обновления, мс */
 } nonagon_t;
 
-static nonagon_t *g_n;   
+static nonagon_t *g_n;
 
 static int max_size(void){
   int cx = GetSystemMetrics(SM_CXVIRTUALSCREEN);
   int cy = GetSystemMetrics(SM_CYVIRTUALSCREEN);
   int m = (cx < cy) ? cx : cy;
-  int s = m * 3 / 4;             
+  int s = m * 3 / 4;
   return (s < MIN_SIZE) ? MIN_SIZE : s;
 }
-
-typedef struct { int x, y, size; } rect2_t;
 
 /* выталкивание из пересечения по оси минимального проникновения */
 static void avoid_rects(int *x, int *y, int size, const rect2_t *oth, int cnt){
   for (int i = 0; i < cnt; i++) {
     int ox = oth[i].x, oy = oth[i].y, os = oth[i].size;
     if (*x + size <= ox || ox + os <= *x ||
-      *y + size <= oy || oy + os <= *y)
+        *y + size <= oy || oy + os <= *y)
       continue;                          /* нет пересечения */
     int pl = (ox + os) - *x;               /* сдвинуть влево */
     int pr = (*x + size) - ox;             /* вправо */
@@ -261,6 +210,67 @@ static void avoid_rects(int *x, int *y, int size, const rect2_t *oth, int cnt){
     else if (m == pu)  *y -= pu;
     else               *y += pd;
   }
+}
+
+typedef struct { nonagon_t *n; rect2_t v[64]; int cnt; } others_t;
+
+static BOOL CALLBACK enum_other(HWND hwnd, LPARAM lp)
+{
+    others_t *o = (others_t *)lp;
+    if (o->cnt >= 64) return TRUE;
+    if (o->n && hwnd == o->n->hwnd) return TRUE;
+    wchar_t cls[64] = {0};
+    if (!GetClassNameW(hwnd, cls, 64) || wcscmp(cls, L"NonagonOverlay") != 0)
+        return TRUE;
+    RECT r;
+    if (!GetWindowRect(hwnd, &r)) return TRUE;
+    o->v[o->cnt].x = r.left;
+    o->v[o->cnt].y = r.top;
+    o->v[o->cnt].size = r.right - r.left;
+    o->cnt++;
+    return TRUE;
+}
+
+/* границы экрана + столкновения с чужими инстансами.
+   EnumWindows выполняется вне критической секции, не чаще OTH_TTL_MS */
+static void clamp_all(nonagon_t *n, int *x, int *y, int size)
+{
+    if (*x < n->vminx) *x = n->vminx;
+    if (*y < n->vminy) *y = n->vminy;
+    if (*x > n->vmaxx - size) *x = n->vmaxx - size;
+    if (*y > n->vmaxy - size) *y = n->vmaxy - size;
+
+    ULONGLONG now = GetTickCount64();
+    rect2_t buf[64];
+    int cnt;
+
+    EnterCriticalSection(&n->lock);
+    int stale = (now - n->oth_tick >= OTH_TTL_MS);
+    cnt = n->oth_cnt;
+    if (!stale && cnt)
+        memcpy(buf, n->oth, sizeof(rect2_t) * (size_t)cnt);
+    LeaveCriticalSection(&n->lock);
+
+    if (stale) {
+        others_t o; memset(&o, 0, sizeof o);
+        o.n = n;
+        EnumWindows(enum_other, (LPARAM)&o);      /* вне CS */
+        EnterCriticalSection(&n->lock);
+        memcpy(n->oth, o.v, sizeof(rect2_t) * (size_t)o.cnt);
+        n->oth_cnt = o.cnt;
+        n->oth_tick = now;
+        cnt = o.cnt;
+        memcpy(buf, o.v, sizeof(rect2_t) * (size_t)cnt);
+        LeaveCriticalSection(&n->lock);
+    }
+
+    if (cnt) {
+        avoid_rects(x, y, size, buf, cnt);
+        if (*x < n->vminx) *x = n->vminx;
+        if (*y < n->vminy) *y = n->vminy;
+        if (*x > n->vmaxx - size) *x = n->vmaxx - size;
+        if (*y > n->vmaxy - size) *y = n->vmaxy - size;
+    }
 }
 
 static void apply_size(nonagon_t *n, int ns){
@@ -319,7 +329,7 @@ static int point_in_nonagon(int x, int y){
     int jn = (i + 1) % N_SIDES;
     double cross = (vx[jn] - vx[i]) * ((double)y - vy[i])
                  - (vy[jn] - vy[i]) * ((double)x - vx[i]);
-    if (cross < 0) return 0; 
+    if (cross < 0) return 0;
   }
   return 1;
 }
@@ -327,7 +337,7 @@ static int point_in_nonagon(int x, int y){
 static LRESULT CALLBACK kbd_hook(int code, WPARAM wp, LPARAM lp){
   if (code == HC_ACTION && g_n && g_n->hwnd && g_n->running) {
     KBDLLHOOKSTRUCT *kb = (KBDLLHOOKSTRUCT *)lp;
-    if (!(kb->flags & LLKHF_UP)) { 
+    if (!(kb->flags & LLKHF_UP)) {
       if (kb->vkCode == VK_ESCAPE) {
         InterlockedExchange(&g_n->running, 0);
         PostThreadMessageW(g_n->ev_tid, WM_QUIT, 0, 0);
@@ -351,13 +361,13 @@ static LRESULT CALLBACK kbd_hook(int code, WPARAM wp, LPARAM lp){
 static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp){
   nonagon_t *n = (nonagon_t *)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
   switch (msg) {
-  case WM_MOUSEWHEEL: 
+  case WM_MOUSEWHEEL:
     if (n) {
       short d = GET_WHEEL_DELTA_WPARAM(wp);
       zoom_step(n, (d > 0) ? -1 : +1);
     }
     return 0;
-  case WM_APP_ZOOM:          
+  case WM_APP_ZOOM:
     if (n) zoom_step(n, (int)lp);
     return 0;
   case WM_SETCURSOR:
@@ -377,14 +387,14 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp){
     if (n) {
       POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
       if (!point_in_nonagon(pt.x, pt.y))
-        return 0;      
+        return 0;
       n->dragging = 1;
       n->offx = GET_X_LPARAM(lp);
       n->offy = GET_Y_LPARAM(lp);
       SetCapture(hwnd);
     }
     return 0;
-  case WM_MOUSEMOVE: 
+  case WM_MOUSEMOVE:
     if (n && n->dragging && (wp & MK_LBUTTON)) {
       POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
       ClientToScreen(hwnd, &pt);
@@ -402,10 +412,10 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp){
     if (n) { n->dragging = 0; }
     ReleaseCapture();
     return 0;
-  case WM_CAPTURECHANGED: 
+  case WM_CAPTURECHANGED:
     if (n) n->dragging = 0;
     return 0;
-  case WM_RBUTTONUP: 
+  case WM_RBUTTONUP:
     if (n) InterlockedExchange(&n->running, 0);
     PostQuitMessage(0);
     return 0;
@@ -461,7 +471,7 @@ static DWORD WINAPI event_loop(LPVOID arg){
   n->pixels = NULL;
   n->kbhook = SetWindowsHookExW(WH_KEYBOARD_LL, kbd_hook,
                               GetModuleHandleW(NULL), 0);
-  SetEvent(n->ready);              
+  SetEvent(n->ready);
   MSG msg;
   while (GetMessageW(&msg, NULL, 0, 0) > 0) {
     TranslateMessage(&msg);
@@ -484,7 +494,7 @@ void *nonagon_init(void){
   n->vminy = GetSystemMetrics(SM_YVIRTUALSCREEN);
   n->vmaxx = n->vminx + GetSystemMetrics(SM_CXVIRTUALSCREEN);
   n->vmaxy = n->vminy + GetSystemMetrics(SM_CYVIRTUALSCREEN);
-  n->wx = (GetSystemMetrics(SM_CXSCREEN) - WIN) / 2; 
+  n->wx = (GetSystemMetrics(SM_CXSCREEN) - WIN) / 2;
   n->wy = (GetSystemMetrics(SM_CYSCREEN) - WIN) / 2;
   clamp_all(n, &n->wx, &n->wy, WIN);
   n->pixels = render_texture(WIN);
@@ -500,7 +510,7 @@ void *nonagon_init(void){
   WaitForSingleObject(n->ready, INFINITE);
   CloseHandle(n->ready);
   n->ready = NULL;
-  if (!n->hwnd) { 
+  if (!n->hwnd) {
     InterlockedExchange(&n->running, 0);
     WaitForSingleObject(n->ev_handle, INFINITE);
     CloseHandle(n->ev_handle);
@@ -542,7 +552,3 @@ void nonagon_close(void *handle){
   free(n);
   g_n = NULL;
 }
-
-
-
-
