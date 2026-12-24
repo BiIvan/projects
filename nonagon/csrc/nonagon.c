@@ -352,80 +352,105 @@ static int cursor_over(nonagon_t *n, int *dx, int *dy){
 
 static void *event_loop(void *arg){
   nonagon_t *n = arg;
+  int fd = ConnectionNumber(n->dpy);
+  int grabbed = 0;
   for (;;) {
-    XEvent ev;
-    XNextEvent(n->dpy, &ev);
-    if (ev.type == Expose) {
-      pthread_mutex_lock(&n->lock);
-      int size = n->size;
-      pthread_mutex_unlock(&n->lock);
-      XPutImage(n->dpy, n->w, n->gc, n->img, 0, 0, 0, 0, size, size);
-    } else if (ev.type == KeyPress) {
-      /* обе колонки раскладки: с Shift и без */
-      KeySym k0 = XLookupKeysym(&ev.xkey, 0);
-      KeySym k1 = XLookupKeysym(&ev.xkey, 1);
-      if (k0 == XK_Escape || k1 == XK_Escape) break;
-      int dir = 0;
-      if (k0 == XK_plus  || k1 == XK_plus  ||
-          k0 == XK_equal || k1 == XK_equal ||
-          k0 == XK_KP_Add)
-          dir = +1;
-      if (k0 == XK_minus || k1 == XK_minus || k0 == XK_KP_Subtract)
-        dir = -1;
-      if (dir && n->running) {
-        int dx, dy;
-        if (cursor_over(n, &dx, &dy))
-            zoom_step(n, dir);
-      }
-    } else if (ev.type == ButtonPress) {
-      if (ev.xbutton.button == 3) break;
-      if (ev.xbutton.button == 4) zoom_step(n, -1); /* колесо от себя — уменьшить */
-      if (ev.xbutton.button == 5) zoom_step(n, +1); /* колесо к себе — увеличить */
-      if (ev.xbutton.button == 1) {
-        pthread_mutex_lock(&n->lock);
-        n->dragging = 1;
-        n->offx = ev.xbutton.x_root - n->wx;
-        n->offy = ev.xbutton.y_root - n->wy;
-        pthread_mutex_unlock(&n->lock);
-        XGrabPointer(n->dpy, n->w, True,
-                     ButtonReleaseMask | PointerMotionMask,
-                     GrabModeAsync, GrabModeAsync,
-                     None, None, CurrentTime);
-      }
-    } else if (ev.type == MotionNotify) {
-      pthread_mutex_lock(&n->lock);
-      int dragging = n->dragging, offx = n->offx, offy = n->offy;
-      pthread_mutex_unlock(&n->lock);
-      if (dragging) {
-        XEvent nxt;
-        while (XPending(n->dpy)) {
-          XPeekEvent(n->dpy, &nxt);
-          if (nxt.type != MotionNotify) break;
-          XNextEvent(n->dpy, &nxt);
-          ev = nxt;
-        }
-        int nx = ev.xmotion.x_root - offx;
-        int ny = ev.xmotion.y_root - offy;
+    while (XPending(n->dpy)) {
+      XEvent ev;
+      XNextEvent(n->dpy, &ev);
+      if (ev.type == Expose) {
         pthread_mutex_lock(&n->lock);
         int size = n->size;
         pthread_mutex_unlock(&n->lock);
-        clamp_pos(n, &nx, &ny, size);        /* вне блокировки */
-        pthread_mutex_lock(&n->lock);
-        int changed = (nx != n->wx || ny != n->wy);
-        if (changed) { n->wx = nx; n->wy = ny; }
-        pthread_mutex_unlock(&n->lock);
-        if (changed) {
-          XMoveWindow(n->dpy, n->w, nx, ny);
-          XFlush(n->dpy);
+        XPutImage(n->dpy, n->w, n->gc, n->img, 0, 0, 0, 0, size, size);
+      } else if (ev.type == KeyPress) {
+        /* обе колонки раскладки: с Shift и без */
+        KeySym k0 = XLookupKeysym(&ev.xkey, 0);
+        KeySym k1 = XLookupKeysym(&ev.xkey, 1);
+        if (k0 == XK_Escape || k1 == XK_Escape) goto done;
+        int dir = 0;
+        if (k0 == XK_plus  || k1 == XK_plus  ||
+            k0 == XK_equal || k1 == XK_equal ||
+            k0 == XK_KP_Add)
+          dir = +1;
+        if (k0 == XK_minus || k1 == XK_minus || k0 == XK_KP_Subtract)
+          dir = -1;
+        if (dir && n->running) {
+          int dx, dy;
+          if (cursor_over(n, &dx, &dy))
+            zoom_step(n, dir);
         }
+      } else if (ev.type == ButtonPress) {
+        if (ev.xbutton.button == 3) goto done;
+        if (ev.xbutton.button == 4) zoom_step(n, -1);
+        if (ev.xbutton.button == 5) zoom_step(n, +1);
+        if (ev.xbutton.button == 1) {
+          pthread_mutex_lock(&n->lock);
+          n->dragging = 1;
+          n->offx = ev.xbutton.x_root - n->wx;
+          n->offy = ev.xbutton.y_root - n->wy;
+          pthread_mutex_unlock(&n->lock);
+          XGrabPointer(n->dpy, n->w, True,
+                       ButtonReleaseMask | PointerMotionMask,
+                       GrabModeAsync, GrabModeAsync,
+                       None, None, CurrentTime);
+        }
+      } else if (ev.type == MotionNotify) {
+        pthread_mutex_lock(&n->lock);
+        int dragging = n->dragging, offx = n->offx, offy = n->offy;
+        pthread_mutex_unlock(&n->lock);
+        if (dragging) {
+          XEvent nxt;
+          while (XPending(n->dpy)) {
+            XPeekEvent(n->dpy, &nxt);
+            if (nxt.type != MotionNotify) break;
+            XNextEvent(n->dpy, &nxt);
+            ev = nxt;
+          }
+          int nx = ev.xmotion.x_root - offx;
+          int ny = ev.xmotion.y_root - offy;
+          pthread_mutex_lock(&n->lock);
+          int size = n->size;
+          pthread_mutex_unlock(&n->lock);
+          clamp_pos(n, &nx, &ny, size);
+          pthread_mutex_lock(&n->lock);
+          int changed = (nx != n->wx || ny != n->wy);
+          if (changed) { n->wx = nx; n->wy = ny; }
+          pthread_mutex_unlock(&n->lock);
+          if (changed) {
+            XMoveWindow(n->dpy, n->w, nx, ny);
+            XFlush(n->dpy);
+          }
+        }
+      } else if (ev.type == ButtonRelease) {
+        pthread_mutex_lock(&n->lock);
+        n->dragging = 0;
+        pthread_mutex_unlock(&n->lock);
+        XUngrabPointer(n->dpy, CurrentTime);
       }
-    } else if (ev.type == ButtonRelease) {
-      pthread_mutex_lock(&n->lock);
-      n->dragging = 0;
-      pthread_mutex_unlock(&n->lock);
-      XUngrabPointer(n->dpy, CurrentTime);
     }
+
+    /* клавиатура: захват только пока курсор над фигурой */
+    int dx, dy;
+    if (n->running && cursor_over(n, &dx, &dy)) {
+      if (!grabbed) {
+        XGrabKeyboard(n->dpy, n->w, True,
+                      GrabModeAsync, GrabModeAsync, CurrentTime);
+        grabbed = 1;
+      }
+    } else if (grabbed) {
+      XUngrabKeyboard(n->dpy, CurrentTime);
+      grabbed = 0;
+    }
+
+    fd_set fds;
+    FD_ZERO(&fds);
+    FD_SET(fd, &fds);
+    struct timeval tv = {0, 50000};   /* 50 мс */
+    select(fd + 1, &fds, NULL, NULL, &tv);
   }
+done:
+  if (grabbed) XUngrabKeyboard(n->dpy, CurrentTime);
   pthread_mutex_lock(&n->lock);
   n->running = 0;
   pthread_mutex_unlock(&n->lock);
@@ -513,7 +538,6 @@ void *nonagon_init(void){
   XSelectInput(n->dpy, n->w, ExposureMask | KeyPressMask |
                              ButtonPressMask | ButtonReleaseMask);
   XMapWindow(n->dpy, n->w);
-  XGrabKeyboard(n->dpy, n->w, True, GrabModeAsync, GrabModeAsync, CurrentTime);
   XPutImage(n->dpy, n->w, n->gc, n->img, 0, 0, 0, 0, WIN, WIN);
   XFlush(n->dpy);
   if (pthread_create(&n->ev_thread, NULL, event_loop, n) != 0) {
