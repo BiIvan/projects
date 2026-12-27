@@ -1,5 +1,7 @@
+//nonagon.c
 #include <math.h>
 #include <stdio.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 #include <pthread.h>
@@ -43,7 +45,17 @@ typedef struct {
   rect2_t oth[64];          /* кэш чужих прямоугольников */
   int oth_cnt;
   long oth_tick;            /* время последнего обновления, мс */
+  Window            tw;      /* окно-подпись */
+  XFontStruct      *tfont;   /* шрифт */
+  unsigned long     tfg;     /* цвет текста */
+  int               tcx, tcy;
+  long tnext;               /* время следующего разрешённого обновления */
+  int  tmap;                /* окно подписи уже показано */
+  long mvnext;
 } nonagon_t;
+
+void nonagon_close(void *handle);
+static void text_win_paint(nonagon_t *n);
 
 static long now_ms(void){
   struct timespec t;
@@ -306,6 +318,7 @@ static void apply_size(nonagon_t *n, int ns){
   if (oldimg) XDestroyImage(oldimg);
   XResizeWindow(n->dpy, n->w, ns, ns);
   XMoveWindow(n->dpy, n->w, nx, ny);
+  text_win_paint(n);
   XPoint pts[N_SIDES];
   for (int i = 0; i < N_SIDES; i++) {
     pts[i].x = (short)vx[i];
@@ -407,6 +420,12 @@ static void *event_loop(void *arg){
             XNextEvent(n->dpy, &nxt);
             ev = nxt;
           }
+          long tm = now_ms();
+          if (tm < n->mvnext) {           /* не чаще ~60 Гц */
+            XFlush(n->dpy);               /* осушить очередь запросов */
+            continue;
+          }
+          n->mvnext = tm + 16;
           int nx = ev.xmotion.x_root - offx;
           int ny = ev.xmotion.y_root - offy;
           pthread_mutex_lock(&n->lock);
@@ -420,6 +439,7 @@ static void *event_loop(void *arg){
           if (changed) {
             XMoveWindow(n->dpy, n->w, nx, ny);
             XFlush(n->dpy);
+            text_win_paint(n);
           }
         }
       } else if (ev.type == ButtonRelease) {
@@ -457,7 +477,16 @@ done:
   return NULL;
 }
 
-void nonagon_close(void *handle);
+/* цвет центрального пикселя текстуры (BGRA).
+   Центр: sat = 0 → белый, значит текст выйдет чёрным.
+   Гвард нужен, чтобы неправильный порядок инициализации не ронял процесс */
+static void center_rgb(nonagon_t *n, unsigned char *r,
+                       unsigned char *g, unsigned char *b){
+  if (!n->img || !n->img->data) { *r = 255; *g = 255; *b = 255; return; }
+  unsigned char *d = (unsigned char *)n->img->data;
+  unsigned char *p = d + 4 * ((size_t)(n->size / 2) * n->size + n->size / 2);
+  *r = p[2]; *g = p[1]; *b = p[0];   /* BGRA */
+}
 
 void *nonagon_init(void){
   XInitThreads();
@@ -495,11 +524,28 @@ void *nonagon_init(void){
     free(n);
     return NULL;
   }
+  /* ---------- цвет текста: инверсия центра текстуры ---------- */
+  unsigned char br, bgc, bb;
+  center_rgb(n, &br, &bgc, &bb);          /* img уже существует */
+  Colormap cmap = DefaultColormap(n->dpy, n->scr);
+  XColor c;
+  c.flags = DoRed | DoGreen | DoBlue;
+  c.red   = (unsigned short)(0xFFFF - ((unsigned)br  << 8));
+  c.green = (unsigned short)(0xFFFF - ((unsigned)bgc << 8));
+  c.blue  = (unsigned short)(0xFFFF - ((unsigned)bb  << 8));
+  if (!XAllocColor(n->dpy, cmap, &c)) {   /* цвет может кончиться — fallback */
+    c.red = 0xFFFF; c.green = 0xFFFF; c.blue = 0xFFFF;
+    XAllocColor(n->dpy, cmap, &c);
+  }
+  n->tfg = c.pixel;
+  n->tcx = n->tcy = INT_MIN;
+  n->tnext = 0;
+  n->mvnext = 0;
   XSetWindowAttributes swa;
   memset(&swa, 0, sizeof swa);
   swa.override_redirect = True;
   swa.colormap = XCreateColormap(n->dpy, RootWindow(n->dpy, n->scr),
-                                 n->vinfo.visual, AllocNone);
+                                n->vinfo.visual, AllocNone);
   swa.background_pixmap = None;
   swa.border_pixel = 0;
   n->wx = (n->Wscr - WIN) / 2;
@@ -537,9 +583,23 @@ void *nonagon_init(void){
   XDestroyRegion(rgn);
   XSelectInput(n->dpy, n->w, ExposureMask | KeyPressMask |
                              ButtonPressMask | ButtonReleaseMask);
+  /* ---------- окно-подпись с координатами ---------- */
+  XSetWindowAttributes sa;
+  memset(&sa, 0, sizeof sa);
+  sa.override_redirect = True;
+  sa.colormap = XCreateColormap(n->dpy, RootWindow(n->dpy, n->scr),
+                                n->vinfo.visual, AllocNone);
+  sa.border_pixel = 0;                       /* ← обязательно для depth 32 */
+  n->tw = XCreateWindow(n->dpy, RootWindow(n->dpy, n->scr), 0, 0, 1, 1, 0,
+                        32, InputOutput, n->vinfo.visual,
+                        CWOverrideRedirect | CWColormap | CWBorderPixel, &sa);
+  n->tfont = XLoadQueryFont(n->dpy, "-misc-fixed-medium-r-normal--14-*");
+  if (!n->tfont) n->tfont = XLoadQueryFont(n->dpy, "fixed");
   XMapWindow(n->dpy, n->w);
   XPutImage(n->dpy, n->w, n->gc, n->img, 0, 0, 0, 0, WIN, WIN);
+  text_win_paint(n);
   XFlush(n->dpy);
+  /* поток событий — последним, когда всё остальное готово */
   if (pthread_create(&n->ev_thread, NULL, event_loop, n) != 0) {
     nonagon_close(n);
     return NULL;
@@ -561,6 +621,7 @@ void nonagon_move(void *handle, int x, int y){
   pthread_mutex_unlock(&n->lock);
   if (changed) {
     XMoveWindow(n->dpy, n->w, x, y);
+    text_win_paint(n);
     XFlush(n->dpy);
   }
 }
@@ -581,10 +642,70 @@ void nonagon_close(void *handle){
   XUngrabKeyboard(n->dpy, CurrentTime);
   XUngrabPointer(n->dpy, CurrentTime);
   XDestroyWindow(n->dpy, n->w);
+  if (n->tw) XDestroyWindow(n->dpy, n->tw);
+  if (n->tfont) XFreeFont(n->dpy, n->tfont);
   XFreeGC(n->dpy, n->gc);
   XDestroyImage(n->img);        /* заодно освобождает буфер data */
   XCloseDisplay(n->dpy);
   pthread_mutex_destroy(&n->lock);
   free(n);
+}
+
+static void text_win_paint(nonagon_t *n){
+  if (!n->tw || !n->tfont) return;
+  long tm = now_ms();
+  if (tm < n->tnext) return;               /* не чаще ~30 Гц */
+  n->tnext = tm + 30;
+  pthread_mutex_lock(&n->lock);
+  int wx = n->wx, wy = n->wy, size = n->size;
+  pthread_mutex_unlock(&n->lock);
+  int cx = wx + size / 2, cy = wy + size / 2;
+  if (cx == n->tcx && cy == n->tcy) return;
+  n->tcx = cx;  n->tcy = cy;
+  char buf[64];
+  snprintf(buf, sizeof buf, "(%d, %d)", cx, cy);
+  int len = (int)strlen(buf);
+  int dir, asc, dsc;
+  XCharStruct cs;
+  XTextExtents(n->tfont, buf, len, &dir, &asc, &dsc, &cs);
+  const int pad = 8;
+  int w = cs.width + 2 * pad, h = asc + dsc + 2 * pad;
+  int px = (DisplayWidth(n->dpy, n->scr) - w) / 2;
+  int py = DisplayHeight(n->dpy, n->scr) - h - 12;
+  /* пиксели текста → маска */
+  Pixmap mp = XCreatePixmap(n->dpy, n->tw, w, h, 1);
+  GC mgc = XCreateGC(n->dpy, mp, 0, NULL);
+  XSetForeground(n->dpy, mgc, 1);
+  XSetFont(n->dpy, mgc, n->tfont->fid);
+  XDrawString(n->dpy, mp, mgc, pad, pad + asc, buf, len);
+  XImage *mimg = XGetImage(n->dpy, mp, 0, 0, w, h, AllPlanes, ZPixmap);
+  XFreeGC(n->dpy, mgc);
+  XFreePixmap(n->dpy, mp);
+  if (!mimg) return;
+  /* буфер RGBA: текст = инверсия центра, остальное прозрачно */
+  unsigned char *pix = malloc((size_t)w * h * 4);
+  if (!pix) { XDestroyImage(mimg); return; }
+  memset(pix, 0, (size_t)w * h * 4);
+  unsigned char br, bgc, bb;
+  center_rgb(n, &br, &bgc, &bb);
+  for (int i = 0; i < w * h; i++) {
+    unsigned a = (unsigned char)mimg->data[i];
+    pix[i * 4 + 0] = (unsigned char)(255 - bb);   /* B */
+    pix[i * 4 + 1] = (unsigned char)(255 - bgc);  /* G */
+    pix[i * 4 + 2] = (unsigned char)(255 - br);   /* R */
+    pix[i * 4 + 3] = a ? 255 : 0;                 /* A */
+  }
+  XDestroyImage(mimg);
+  XImage *img = XCreateImage(n->dpy, n->vinfo.visual, 32, ZPixmap, 0,
+                             (char *)pix, w, h, 32, w * 4);
+  if (!img) { free(pix); return; }
+  XMoveResizeWindow(n->dpy, n->tw, px, py, w, h);
+  XGCValues gcv;
+  GC gc = XCreateGC(n->dpy, n->tw, 0, &gcv);
+  XPutImage(n->dpy, n->tw, gc, img, 0, 0, 0, 0, w, h);
+  XFreeGC(n->dpy, gc);
+  XDestroyImage(img);                        /* освободит pix */
+  if (!n->tmap) { XMapRaised(n->dpy, n->tw); n->tmap = 1; }
+  XFlush(n->dpy);
 }
 

@@ -16,11 +16,11 @@
 #define FADE_FAR  44
 #define MIN_SIZE   9
 #define DIAMETER  234
+#define OTH_TTL_MS 100
 #define ZOOM_STEP  1.25
 #define WIN       DIAMETER
 #define RADIUS    (DIAMETER / 2)
 #define WM_APP_ZOOM (WM_APP + 1)
-#define OTH_TTL_MS 100
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -178,9 +178,14 @@ typedef struct {
   rect2_t oth[64];          /* кэш чужих прямоугольников */
   int oth_cnt;
   ULONGLONG oth_tick;       /* время последнего обновления, мс */
+  HWND    twnd;      /* окно-подпись с координатами */
+  HFONT   tfont;     /* шрифт подписи */
+  int     tcx, tcy;  /* центр, при котором подпись рисовалась в последний раз */
+  COLORREF bgcol;          /* цвет центрального пикселя (фон фигуры) */
 } nonagon_t;
 
 static nonagon_t *g_n;
+static void text_win_paint(nonagon_t *n);
 
 static int max_size(void){
   int cx = GetSystemMetrics(SM_CXVIRTUALSCREEN);
@@ -273,6 +278,12 @@ static void clamp_all(nonagon_t *n, int *x, int *y, int size)
     }
 }
 
+/* центр текстуры: sat=0 → белый при любом hue; читаем BGRA */
+static void update_bgcol(nonagon_t *n, const unsigned char *data, int size){
+  const unsigned char *p = data + 4 * ((size_t)(size / 2) * size + size / 2);
+  n->bgcol = RGB(p[2], p[1], p[0]);
+}
+
 static void apply_size(nonagon_t *n, int ns){
   unsigned char *px = render_texture(ns);
   if (!px) return;
@@ -295,6 +306,7 @@ static void apply_size(nonagon_t *n, int ns){
   void *pv = NULL;
   HBITMAP bmp = CreateDIBSection(scr, &bi, DIB_RGB_COLORS, &pv, NULL, 0);
   memcpy(pv, px, (size_t)ns * ns * 4);
+  update_bgcol(n, px, ns);
   HDC mem = CreateCompatibleDC(scr);
   HGDIOBJ old = SelectObject(mem, bmp);
   POINT src = {0, 0}, dst = {nx, ny};
@@ -313,6 +325,7 @@ static void apply_size(nonagon_t *n, int ns){
   n->wx = nx;
   n->wy = ny;
   LeaveCriticalSection(&n->lock);
+  text_win_paint(n);
 }
 
 static void zoom_step(nonagon_t *n, int dir){
@@ -405,6 +418,7 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp){
         n->wx = nx; n->wy = ny;
         SetWindowPos(hwnd, NULL, nx, ny, 0, 0,
                      SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        text_win_paint(n);
       }
     }
     return 0;
@@ -467,6 +481,7 @@ static DWORD WINAPI event_loop(LPVOID arg){
     ReleaseDC(NULL, scr);
     ShowWindow(n->hwnd, SW_SHOWNOACTIVATE);
   }
+  update_bgcol(n, n->pixels, WIN);
   free(n->pixels);
   n->pixels = NULL;
   n->kbhook = SetWindowsHookExW(WH_KEYBOARD_LL, kbd_hook,
@@ -519,6 +534,24 @@ void *nonagon_init(void){
     g_n = NULL;
     return NULL;
   }
+  WNDCLASSW wt = { 0 };
+  wt.lpfnWndProc   = DefWindowProcW;
+  wt.hInstance     = GetModuleHandleW(NULL);
+  wt.lpszClassName = L"NonagonOverlayText";
+  RegisterClassW(&wt);
+
+  n->twnd = CreateWindowExW(
+    WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW |
+    WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+    wt.lpszClassName, L"", WS_POPUP, 0, 0, 1, 1,
+    NULL, NULL, wt.hInstance, NULL);
+
+  n->tfont = CreateFontW(-16, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
+                        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                        ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_DONTCARE,
+                        L"Consolas");
+  n->tcx = n->tcy = INT_MIN;
+  text_win_paint(n);
   return n;
 }
 
@@ -530,9 +563,11 @@ void nonagon_move(void *handle, int x, int y){
   int changed = (x != n->wx || y != n->wy);
   if (changed) { n->wx = x; n->wy = y; }
   LeaveCriticalSection(&n->lock);
-  if (changed)
+  if (changed){
     SetWindowPos(n->hwnd, NULL, x, y, 0, 0,
                  SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    text_win_paint(n);
+  }
 }
 
 int nonagon_done(void *handle){
@@ -548,7 +583,67 @@ void nonagon_close(void *handle){
   PostThreadMessageW(n->ev_tid, WM_QUIT, 0, 0);
   WaitForSingleObject(n->ev_handle, INFINITE);
   CloseHandle(n->ev_handle);
+  if (n->twnd)  { DestroyWindow(n->twnd); n->twnd = NULL; }
+  if (n->tfont) { DeleteObject(n->tfont); n->tfont = NULL; }
   DeleteCriticalSection(&n->lock);
   free(n);
   g_n = NULL;
+}
+
+static COLORREF text_color(nonagon_t *n){
+  COLORREF bg = n->bgcol;
+  return RGB(255 - GetRValue(bg), 255 - GetGValue(bg), 255 - GetBValue(bg));
+}
+
+static void text_win_paint(nonagon_t *n){
+  if (!n->twnd) return;
+  int cx = n->wx + n->size / 2;
+  int cy = n->wy + n->size / 2;
+  if (cx == n->tcx && cy == n->tcy) return; 
+  n->tcx = cx;  n->tcy = cy;
+  wchar_t buf[64];
+  swprintf(buf, 64, L"(%d, %d)", cx, cy);
+  HDC  sdc = GetDC(NULL);
+  HFONT of = (HFONT)SelectObject(sdc, n->tfont);
+  SIZE ts;
+  GetTextExtentPoint32W(sdc, buf, (int)wcslen(buf), &ts);
+  SelectObject(sdc, of);
+  const int pad = 8;
+  int w = ts.cx + 2 * pad, h = ts.cy + 2 * pad;
+  int px = (GetSystemMetrics(SM_CXSCREEN) - w) / 2;
+  int py = GetSystemMetrics(SM_CYSCREEN) - h - 12;
+  BITMAPINFO bi = { 0 };
+  bi.bmiHeader.biSize        = sizeof(BITMAPINFOHEADER);
+  bi.bmiHeader.biWidth       = w;
+  bi.bmiHeader.biHeight      = -h;        /* строки сверху вниз */
+  bi.bmiHeader.biPlanes      = 1;
+  bi.bmiHeader.biBitCount    = 32;
+  bi.bmiHeader.biCompression = BI_RGB;
+  DWORD *bits = NULL;
+  HBITMAP bmp = CreateDIBSection(sdc, &bi, DIB_RGB_COLORS, (void **)&bits, NULL, 0);
+  HDC  mdc = CreateCompatibleDC(sdc);
+  HBITMAP ob = (HBITMAP)SelectObject(mdc, bmp);
+  SetBkMode(mdc, TRANSPARENT);
+  SetTextColor(mdc, RGB(255, 255, 255));
+  TextOutW(mdc, pad, pad, buf, (int)wcslen(buf));
+  COLORREF tc = text_color(n);
+  for (int i = 0; i < w * h; i++) {
+    unsigned a = bits[i] & 0xFF;                    
+    bits[i] = (a << 24)
+      | ((GetRValue(tc) * a / 255) << 16)
+      | ((GetGValue(tc) * a / 255) << 8)
+      |  (GetBValue(tc) * a / 255);
+  }
+  POINT src = { 0, 0 }, dst = { px, py };
+  SIZE  sz  = { w, h };
+  BLENDFUNCTION bf = { AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
+  HDC wdc = GetDC(n->twnd);
+  UpdateLayeredWindow(n->twnd, wdc, &dst, &sz, mdc, &src, 0, &bf, ULW_ALPHA);
+  ReleaseDC(n->twnd, wdc);
+  ShowWindow(n->twnd, SW_SHOWNOACTIVATE);   /* ← вот это */
+  ReleaseDC(n->twnd, wdc);
+  SelectObject(mdc, ob);
+  DeleteObject(bmp);
+  DeleteDC(mdc);
+  ReleaseDC(NULL, sdc);
 }
