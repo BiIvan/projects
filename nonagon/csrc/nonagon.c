@@ -421,11 +421,11 @@ static void *event_loop(void *arg){
             ev = nxt;
           }
           long tm = now_ms();
-          if (tm < n->mvnext) {           /* не чаще ~60 Гц */
+          if (tm < n->mvnext) {           /* не чаще ~30 Гц */
             XFlush(n->dpy);               /* осушить очередь запросов */
             continue;
           }
-          n->mvnext = tm + 16;
+          n->mvnext = tm + 33;
           int nx = ev.xmotion.x_root - offx;
           int ny = ev.xmotion.y_root - offy;
           pthread_mutex_lock(&n->lock);
@@ -621,7 +621,7 @@ void nonagon_move(void *handle, int x, int y){
   pthread_mutex_unlock(&n->lock);
   if (changed) {
     XMoveWindow(n->dpy, n->w, x, y);
-    text_win_paint(n);
+    /*text_win_paint(n);*/
     XFlush(n->dpy);
   }
 }
@@ -672,39 +672,30 @@ static void text_win_paint(nonagon_t *n){
   int w = cs.width + 2 * pad, h = asc + dsc + 2 * pad;
   int px = (DisplayWidth(n->dpy, n->scr) - w) / 2;
   int py = DisplayHeight(n->dpy, n->scr) - h - 12;
-  /* пиксели текста → маска */
-  Pixmap mp = XCreatePixmap(n->dpy, n->tw, w, h, 1);
+  /* рисуем прямо в 32-битный pixmap: фон прозрачный, глифы — цветом */
+  Pixmap mp = XCreatePixmap(n->dpy, n->tw, w, h, 32);
   GC mgc = XCreateGC(n->dpy, mp, 0, NULL);
-  XSetForeground(n->dpy, mgc, 1);
-  XSetFont(n->dpy, mgc, n->tfont->fid);
-  XDrawString(n->dpy, mp, mgc, pad, pad + asc, buf, len);
-  XImage *mimg = XGetImage(n->dpy, mp, 0, 0, w, h, AllPlanes, ZPixmap);
-  XFreeGC(n->dpy, mgc);
-  XFreePixmap(n->dpy, mp);
-  if (!mimg) return;
-  /* буфер RGBA: текст = инверсия центра, остальное прозрачно */
-  unsigned char *pix = malloc((size_t)w * h * 4);
-  if (!pix) { XDestroyImage(mimg); return; }
-  memset(pix, 0, (size_t)w * h * 4);
   unsigned char br, bgc, bb;
   center_rgb(n, &br, &bgc, &bb);
-  for (int i = 0; i < w * h; i++) {
-    unsigned a = (unsigned char)mimg->data[i];
-    pix[i * 4 + 0] = (unsigned char)(255 - bb);   /* B */
-    pix[i * 4 + 1] = (unsigned char)(255 - bgc);  /* G */
-    pix[i * 4 + 2] = (unsigned char)(255 - br);   /* R */
-    pix[i * 4 + 3] = a ? 255 : 0;                 /* A */
-  }
-  XDestroyImage(mimg);
-  XImage *img = XCreateImage(n->dpy, n->vinfo.visual, 32, ZPixmap, 0,
-                             (char *)pix, w, h, 32, w * 4);
-  if (!img) { free(pix); return; }
+  XSetForeground(n->dpy, mgc, 0);              /* всё прозрачно */
+  XFillRectangle(n->dpy, mp, mgc, 0, 0, w, h);
+  unsigned long fg = 0xFF000000UL
+                   | ((unsigned long)(255 - br) << 16)
+                   | ((unsigned long)(255 - bgc) << 8)
+                   | (unsigned long)(255 - bb);
+  XSetForeground(n->dpy, mgc, fg);
+  XSetFont(n->dpy, mgc, n->tfont->fid);
+  XDrawString(n->dpy, mp, mgc, pad, pad + asc, buf, len);
+  XImage *img = XGetImage(n->dpy, mp, 0, 0, w, h, AllPlanes, ZPixmap);
+  XFreeGC(n->dpy, mgc);
+  XFreePixmap(n->dpy, mp);
+  if (!img) return;
   XMoveResizeWindow(n->dpy, n->tw, px, py, w, h);
   XGCValues gcv;
   GC gc = XCreateGC(n->dpy, n->tw, 0, &gcv);
   XPutImage(n->dpy, n->tw, gc, img, 0, 0, 0, 0, w, h);
   XFreeGC(n->dpy, gc);
-  XDestroyImage(img);                        /* освободит pix */
+  XDestroyImage(img);                        /* освободит буфер */
   if (!n->tmap) { XMapRaised(n->dpy, n->tw); n->tmap = 1; }
   XFlush(n->dpy);
 }
