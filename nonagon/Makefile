@@ -18,7 +18,7 @@ nonagon: libnonagon.so main.go wrapper_linux.go
 
 nonagon.dll: csrc/nonagon_win.c csrc/nonagon.h
 	$(MINGW) -shared -o $@ -Wl,--out-implib,libnonagon.dll.a \
-	    -O2 csrc/nonagon_win.c -luser32 -lgdi32
+	    -O2 csrc/nonagon_win.c -luser32 -lgdi32 -lwinmm
 
 nonagon.exe: nonagon.dll main.go wrapper_windows.go
 	GOOS=windows CGO_ENABLED=1 CC=$(MINGW) \
@@ -37,7 +37,7 @@ nonagon-c: csrc/main.c csrc/nonagon.c csrc/nonagon.h
 
 nonagon-c.exe: csrc/main.c csrc/nonagon_win.c csrc/nonagon.h
 	$(MINGW) -O2 -mwindows -static-libgcc -o $@ \
-	    csrc/main.c csrc/nonagon_win.c -luser32 -lgdi32
+	    csrc/main.c csrc/nonagon_win.c -luser32 -lgdi32 -lwinmm
 
 # --- Дистрибутивы с run-файлами ---
 

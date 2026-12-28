@@ -1,26 +1,108 @@
-//nonagon.c
 #include <math.h>
+#include <time.h>
 #include <stdio.h>
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include <pthread.h>
+#include <sys/wait.h>
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
 #include <X11/Xatom.h>
 #include <X11/keysym.h>
 #include <X11/extensions/shape.h>
 
-#define FADE_NEAR 3
-#define MIN_SIZE  9
-#define N_SIDES   9
 #define SS        4            /* суперсэмплинг 4x4 */
+#define N_SIDES   9
+#define MIN_SIZE  9
+#define FADE_NEAR 3
 #define FADE_FAR  44
 #define DIAMETER  234
+#define WIN       DIAMETER
 #define OTH_TTL_MS 100
 #define ZOOM_STEP 1.25
-#define WIN       DIAMETER
 #define RADIUS    (DIAMETER / 2)
+
+/* ---------- звук удара об стену: «капля» ---------- */
+#define SND_RATE        44100
+#define SND_MAX_MS      300
+#define SND_COOLDOWN_MS 200
+
+static short snd_pcm[SND_RATE * SND_MAX_MS / 1000];   /* до 0.3 с */
+static int   snd_len;
+static int   snd_have;
+static char  snd_path[64];
+static unsigned char snd_wav[44 + sizeof snd_pcm];
+
+static void put32(unsigned char *p, unsigned v){
+  p[0] = (unsigned char)v;         p[1] = (unsigned char)(v >> 8);
+  p[2] = (unsigned char)(v >> 16); p[3] = (unsigned char)(v >> 24);
+}
+
+static void put16(unsigned char *p, unsigned v){
+  p[0] = (unsigned char)v; p[1] = (unsigned char)(v >> 8);
+}
+
+/* синтез: короткий щелчок (затухающий шум) + растущий тон с затуханием */
+static void snd_make(void){
+  double dur = 0.10 + 0.20 * (rand() / (double)RAND_MAX);
+  double f0  = 380.0 + 220.0 * (rand() / (double)RAND_MAX);
+  double f1  = f0 * (2.2 + 0.8 * (rand() / (double)RAND_MAX));
+  int n = (int)(dur * SND_RATE);
+  if (n > (int)(sizeof snd_pcm / sizeof snd_pcm[0]))
+    n = (int)(sizeof snd_pcm / sizeof snd_pcm[0]);
+  double ph = 0, tau = dur / 4.0;
+  for (int i = 0; i < n; i++) {
+    double t = i / (double)SND_RATE;
+    double k = t / dur;
+    double f = f0 + (f1 - f0) * k * k;          /* квадратичный рост тона */
+    ph += 2.0 * M_PI * f / SND_RATE;
+    double env = exp(-t / tau);                 /* затухание тона */
+    double s = (sin(ph) + 0.35 * sin(2 * ph)) * env;
+    /* атака: первые ~3 мс — щелчок из затухающего шума */
+    if (t < 0.010)
+      s += (rand() / (double)RAND_MAX - 0.5) * exp(-t / 0.003) * 0.3;
+    int v = (int)(s * 0.4 * 32767);
+    if (v >  32767) v =  32767;
+    if (v < -32767) v = -32767;
+    snd_pcm[i] = (short)v;
+  }
+  snd_len = n;
+}
+
+/* упаковка в WAV-контейнер: 44 байта заголовка + PCM16 mono */
+static int wav_build(unsigned char *out){
+  int data = snd_len * 2, rate = SND_RATE;
+  put32(out,      0x46464952);        /* "RIFF" */
+  put32(out + 4,  36 + data);
+  put32(out + 8,  0x45564157);        /* "WAVE" */
+  put32(out + 12, 0x20746D66);        /* "fmt " */
+  put32(out + 16, 16);
+  put16(out + 20, 1);                 /* PCM */
+  put16(out + 22, 1);                 /* mono */
+  put32(out + 24, rate);
+  put32(out + 28, rate * 2);
+  put16(out + 32, 2);
+  put16(out + 34, 16);
+  put32(out + 36, 0x61746164);        /* "data" */
+  put32(out + 40, data);
+  for (int i = 0; i < snd_len; i++) {
+    out[44 + 2*i]     = (unsigned char)(snd_pcm[i] & 0xFF);
+    out[44 + 2*i + 1] = (unsigned char)((snd_pcm[i] >> 8) & 0xFF);
+  }
+  return 44 + data;
+}
+
+/* воспроизведение без новых зависимостей: aplay, при его отсутствии paplay */
+static void snd_play(void){
+  if (!snd_have) return;
+  pid_t p = fork();
+  if (p != 0) return;                     /* родитель не ждёт */
+  execlp("aplay",  "aplay",  "-q", snd_path, (char *)NULL);
+  execlp("paplay", "paplay", snd_path, (char *)NULL);
+  _exit(0);
+}
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -51,7 +133,9 @@ typedef struct {
   int               tcx, tcy;
   long tnext;               /* время следующего разрешённого обновления */
   int  tmap;                /* окно подписи уже показано */
-  long mvnext;
+  long mvnext;              /* следующее разрешённое перемещение */
+  int  was_bumped;          /* фигура уже прижата к стене */
+  long snd_next;            /* cooldown звука */
 } nonagon_t;
 
 void nonagon_close(void *handle);
@@ -257,8 +341,10 @@ static void avoid_rects(int *x, int *y, int size, const rect2_t *oth, int cnt){
 }
 
 /* clamp_pos вызывается ТОЛЬКО вне n->lock:
-   внутри делает XQueryTree и другие Xlib-вызовы */
+   внутри делает XQueryTree и другие Xlib-вызовы.
+   Если позиция изменилась (упёрлись в стену или в соседа) — «плинк» */
 static void clamp_pos(nonagon_t *n, int *x, int *y, int size){
+  int ox = *x, oy = *y;
   if (*x < n->vminx) *x = n->vminx;
   if (*y < n->vminy) *y = n->vminy;
   if (*x > n->vmaxx - size) *x = n->vmaxx - size;
@@ -287,6 +373,16 @@ static void clamp_pos(nonagon_t *n, int *x, int *y, int size){
     if (*x > n->vmaxx - size) *x = n->vmaxx - size;
     if (*y > n->vmaxy - size) *y = n->vmaxy - size;
   }
+
+  /* звук: первый контакт со стеной или соседом, только при перетаскивании */
+  int bumped = (ox != *x || oy != *y);
+  int fire;
+  pthread_mutex_lock(&n->lock);
+  fire = bumped && n->dragging && !n->was_bumped && tm >= n->snd_next;
+  if (fire) n->snd_next = tm + SND_COOLDOWN_MS;
+  n->was_bumped = bumped;
+  pthread_mutex_unlock(&n->lock);
+  if (fire) snd_play();
 }
 
 /* перерендер под новый размер: вызывается только из event_loop */
@@ -493,6 +589,13 @@ void *nonagon_init(void){
   nonagon_t *n = calloc(1, sizeof(nonagon_t));
   if (!n) return NULL;
   pthread_mutex_init(&n->lock, NULL);
+  /* свой «голос» на каждый процесс: сид от PID и времени */
+  srand((unsigned)((getpid() << 16) ^ (unsigned)time(NULL)));
+  snd_make();
+  int wl = wav_build(snd_wav);
+  snprintf(snd_path, sizeof snd_path, "/tmp/nonagon_bump_%d.wav", (int)getpid());
+  FILE *f = fopen(snd_path, "wb");
+  if (f) { fwrite(snd_wav, 1, (size_t)wl, f); fclose(f); snd_have = 1; }
   n->running = 1;
   n->dpy = XOpenDisplay(NULL);
   if (!n->dpy) { pthread_mutex_destroy(&n->lock); free(n); return NULL; }
@@ -589,7 +692,7 @@ void *nonagon_init(void){
   sa.override_redirect = True;
   sa.colormap = XCreateColormap(n->dpy, RootWindow(n->dpy, n->scr),
                                 n->vinfo.visual, AllocNone);
-  sa.border_pixel = 0;                       /* ← обязательно для depth 32 */
+  sa.border_pixel = 0;                       /* обязательно для depth 32 */
   n->tw = XCreateWindow(n->dpy, RootWindow(n->dpy, n->scr), 0, 0, 1, 1, 0,
                         32, InputOutput, n->vinfo.visual,
                         CWOverrideRedirect | CWColormap | CWBorderPixel, &sa);
@@ -621,7 +724,7 @@ void nonagon_move(void *handle, int x, int y){
   pthread_mutex_unlock(&n->lock);
   if (changed) {
     XMoveWindow(n->dpy, n->w, x, y);
-    /*text_win_paint(n);*/
+    text_win_paint(n);
     XFlush(n->dpy);
   }
 }
@@ -699,4 +802,3 @@ static void text_win_paint(nonagon_t *n){
   if (!n->tmap) { XMapRaised(n->dpy, n->tw); n->tmap = 1; }
   XFlush(n->dpy);
 }
-

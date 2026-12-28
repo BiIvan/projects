@@ -1,4 +1,3 @@
-// csrc/nonagon_win.c
 #define UNICODE
 #define _UNICODE
 #include <math.h>
@@ -7,6 +6,7 @@
 #include <string.h>
 #include <windows.h>
 #include <windowsx.h>
+#include <mmsystem.h>
 
 #include "nonagon.h"
 
@@ -25,6 +25,75 @@
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
 #endif
+
+/* ---------- звук удара об стену: «капля» ---------- */
+#define SND_RATE        44100
+#define SND_MAX_MS      300
+#define SND_COOLDOWN_MS 200
+
+static short snd_pcm[SND_RATE * SND_MAX_MS / 1000];   /* до 0.3 с */
+static int   snd_len;
+static unsigned char snd_wav[44 + sizeof snd_pcm];
+
+static void put32(unsigned char *p, unsigned v){
+  p[0] = (unsigned char)v;         p[1] = (unsigned char)(v >> 8);
+  p[2] = (unsigned char)(v >> 16); p[3] = (unsigned char)(v >> 24);
+}
+static void put16(unsigned char *p, unsigned v){
+  p[0] = (unsigned char)v; p[1] = (unsigned char)(v >> 8);
+}
+
+/* синтез: частота растёт (капля «падает»), амплитуда затухает */
+static void snd_make(void){
+  double dur = 0.10 + 0.20 * (rand() / (double)RAND_MAX);
+  double f0  = 380.0 + 220.0 * (rand() / (double)RAND_MAX);
+  double f1  = f0 * (2.2 + 0.8 * (rand() / (double)RAND_MAX));
+  int n = (int)(dur * SND_RATE);
+  if (n > (int)(sizeof snd_pcm / sizeof snd_pcm[0]))
+    n = (int)(sizeof snd_pcm / sizeof snd_pcm[0]);
+  double ph = 0, tau = dur / 4.0;
+  for (int i = 0; i < n; i++) {
+    double t = i / (double)SND_RATE;
+    double k = t / dur;
+    double f = f0 + (f1 - f0) * k * k;          /* квадратичный рост тона */
+    ph += 2.0 * M_PI * f / SND_RATE;
+    double env = exp(-t / tau);                 /* затухание */
+    double s = (sin(ph) + 0.35 * sin(2 * ph)) * env;
+    int v = (int)(s * 0.4 * 32767);
+    if (v >  32767) v =  32767;
+    if (v < -32767) v = -32767;
+    snd_pcm[i] = (short)v;
+  }
+  snd_len = n;
+}
+
+/* упаковка в WAV-контейнер: 44 байта заголовка + PCM16 mono */
+static int wav_build(unsigned char *out){
+  int data = snd_len * 2, rate = SND_RATE;
+  put32(out,      0x46464952);        /* "RIFF" */
+  put32(out + 4,  36 + data);
+  put32(out + 8,  0x45564157);        /* "WAVE" */
+  put32(out + 12, 0x20746D66);        /* "fmt " */
+  put32(out + 16, 16);
+  put16(out + 20, 1);                 /* PCM */
+  put16(out + 22, 1);                 /* mono */
+  put32(out + 24, rate);
+  put32(out + 28, rate * 2);
+  put16(out + 32, 2);
+  put16(out + 34, 16);
+  put32(out + 36, 0x61746164);        /* "data" */
+  put32(out + 40, data);
+  for (int i = 0; i < snd_len; i++) {
+    out[44 + 2*i]     = (unsigned char)(snd_pcm[i] & 0xFF);
+    out[44 + 2*i + 1] = (unsigned char)((snd_pcm[i] >> 8) & 0xFF);
+  }
+  return 44 + data;
+}
+
+static void snd_play(void){
+  PlaySoundW((LPCWSTR)snd_wav, NULL,
+             SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
+}
 
 static void hsv_to_rgb(double h, double s, double v,
                        unsigned char *r, unsigned char *g, unsigned char *b){
@@ -182,6 +251,10 @@ typedef struct {
   HFONT   tfont;     /* шрифт подписи */
   int     tcx, tcy;  /* центр, при котором подпись рисовалась в последний раз */
   COLORREF bgcol;          /* цвет центрального пикселя (фон фигуры) */
+  ULONGLONG tnext;    /* следующее разрешённое обновление подписи */
+  ULONGLONG mvnext;   /* следующее разрешённое перемещение */
+  int       was_bumped;   /* фигура уже прижата к стене */
+  ULONGLONG snd_next;     /* cooldown звука */
 } nonagon_t;
 
 static nonagon_t *g_n;
@@ -237,9 +310,11 @@ static BOOL CALLBACK enum_other(HWND hwnd, LPARAM lp)
 }
 
 /* границы экрана + столкновения с чужими инстансами.
-   EnumWindows выполняется вне критической секции, не чаще OTH_TTL_MS */
+   EnumWindows выполняется вне критической секции, не чаще OTH_TTL_MS.
+   Если позиция изменилась (упёрлись в стену или в соседа) — «плинк» */
 static void clamp_all(nonagon_t *n, int *x, int *y, int size)
 {
+    int ox = *x, oy = *y;
     if (*x < n->vminx) *x = n->vminx;
     if (*y < n->vminy) *y = n->vminy;
     if (*x > n->vmaxx - size) *x = n->vmaxx - size;
@@ -276,6 +351,16 @@ static void clamp_all(nonagon_t *n, int *x, int *y, int size)
         if (*x > n->vmaxx - size) *x = n->vmaxx - size;
         if (*y > n->vmaxy - size) *y = n->vmaxy - size;
     }
+
+    /* звук: первый контакт со стеной или соседом, только при перетаскивании */
+    int bumped = (ox != *x || oy != *y);
+    EnterCriticalSection(&n->lock);
+    int fire = bumped && n->dragging && !n->was_bumped
+            && GetTickCount64() >= n->snd_next;
+    if (fire) n->snd_next = GetTickCount64() + SND_COOLDOWN_MS;
+    n->was_bumped = bumped;
+    LeaveCriticalSection(&n->lock);
+    if (fire) snd_play();
 }
 
 /* центр текстуры: sat=0 → белый при любом hue; читаем BGRA */
@@ -409,6 +494,9 @@ static LRESULT CALLBACK wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp){
     return 0;
   case WM_MOUSEMOVE:
     if (n && n->dragging && (wp & MK_LBUTTON)) {
+      ULONGLONG tm = GetTickCount64();
+      if (tm < n->mvnext) return 0;        /* не чаще ~30 Гц */
+      n->mvnext = tm + 33;
       POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
       ClientToScreen(hwnd, &pt);
       int nx = pt.x - n->offx;
@@ -505,6 +593,9 @@ void *nonagon_init(void){
   n->running = 1;
   InitializeCriticalSection(&n->lock);
   SetProcessDPIAware();
+  srand((unsigned)((GetCurrentProcessId() << 16) ^ GetTickCount64()));
+  snd_make();
+  wav_build(snd_wav);
   n->vminx = GetSystemMetrics(SM_XVIRTUALSCREEN);
   n->vminy = GetSystemMetrics(SM_YVIRTUALSCREEN);
   n->vmaxx = n->vminx + GetSystemMetrics(SM_CXVIRTUALSCREEN);
@@ -551,6 +642,8 @@ void *nonagon_init(void){
                         ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_DONTCARE,
                         L"Consolas");
   n->tcx = n->tcy = INT_MIN;
+  n->tnext = 0;
+  n->mvnext = 0;
   text_win_paint(n);
   return n;
 }
@@ -597,9 +690,12 @@ static COLORREF text_color(nonagon_t *n){
 
 static void text_win_paint(nonagon_t *n){
   if (!n->twnd) return;
+  ULONGLONG tm = GetTickCount64();
+  if (tm < n->tnext) return;               /* не чаще ~30 Гц */
+  n->tnext = tm + 30;
   int cx = n->wx + n->size / 2;
   int cy = n->wy + n->size / 2;
-  if (cx == n->tcx && cy == n->tcy) return; 
+  if (cx == n->tcx && cy == n->tcy) return;
   n->tcx = cx;  n->tcy = cy;
   wchar_t buf[64];
   swprintf(buf, 64, L"(%d, %d)", cx, cy);
@@ -628,7 +724,7 @@ static void text_win_paint(nonagon_t *n){
   TextOutW(mdc, pad, pad, buf, (int)wcslen(buf));
   COLORREF tc = text_color(n);
   for (int i = 0; i < w * h; i++) {
-    unsigned a = bits[i] & 0xFF;                    
+    unsigned a = bits[i] & 0xFF;
     bits[i] = (a << 24)
       | ((GetRValue(tc) * a / 255) << 16)
       | ((GetGValue(tc) * a / 255) << 8)
@@ -640,8 +736,7 @@ static void text_win_paint(nonagon_t *n){
   HDC wdc = GetDC(n->twnd);
   UpdateLayeredWindow(n->twnd, wdc, &dst, &sz, mdc, &src, 0, &bf, ULW_ALPHA);
   ReleaseDC(n->twnd, wdc);
-  ShowWindow(n->twnd, SW_SHOWNOACTIVATE);   /* ← вот это */
-  ReleaseDC(n->twnd, wdc);
+  ShowWindow(n->twnd, SW_SHOWNOACTIVATE);
   SelectObject(mdc, ob);
   DeleteObject(bmp);
   DeleteDC(mdc);
